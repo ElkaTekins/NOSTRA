@@ -200,38 +200,90 @@ https://<your-render-url>/api/quota
 
 ## 🫁 How the Device Works & Patient Guidance Flow
 
-NOSTRA combines a terminal for the patient and operator, a sensor node, and optional online voice guidance. The terminal starts a sensor cycle and displays timed instructions. The sensor node samples its channels, extracts features, and runs its on-device classifier; the terminal then requests the reported cycle result. When internet and the voice service are available, the patient can also hear guidance and ask general questions. The screening cycle is designed to finish in about 30 seconds.
+NOSTRA is made of **three cooperating parts**. The two boards on the table do all the sensing and classification locally; the cloud part only adds the voice assistant and dataset logging.
+
+### Role of each part
+
+| Part | Where it runs | What it does | What it does **not** do |
+|---|---|---|---|
+| **ESP-Mosaico terminal** | On the table, facing the patient | Shows the 480x480 touch UI (Start / Stop / Repeat), runs the phase countdown (Baseline 10 s → Exhale 8 s → Recovery 12 s), tells the Arduino to start a cycle, reads the result back, displays it, and streams microphone/speaker audio to the Agora voice channel. | Does not sense gas and does not run the ML model. |
+| **Arduino UNO R4 WiFi (sensor node)** | Next to the terminal, holding the e-nose intake | Hosts a small HTTP server (`GET /health`, `GET /status`, `POST /start` with `X-Secret`). On `/start` it runs a 30-sample acquisition cycle over 6 gas channels + temperature/humidity, extracts features, and runs the on-chip 48-tree Random Forest. Reports `predicted_class`, `vote_share`, and `quality` in `/status`. | Needs no internet and does not talk to the patient. |
+| **Agora Conversational AI (via Render backend)** | Cloud (`agora/src/server.ts` on Render + Agora) | Creates a voice channel for the terminal, then joins an AI agent named **NOSTRA** into it. Pipeline: Deepgram Nova-3 (speech-to-text) → GPT-4o-mini (reasoning, with NOSTRA's safety prompt) → OpenAI TTS (voice "alloy"). It greets the patient, gives spoken breath guidance, reads out the simulated result, and answers general questions in English, Bahasa Indonesia, or Bahasa Melayu. The backend also enforces quota limits (3-min session, 30-s idle) and logs session CSVs. | Does not classify the breath or decide the result; it only *reads* what the Arduino reported. Never gives a diagnosis, glucose value, diet, or medication advice. |
+
+```
+ Patient ──speaks/listens──► ESP-Mosaico ◄──HTTP (local Wi-Fi)──► Arduino UNO R4 + e-nose
+                               │  ▲                                (sense + edge ML)
+              HTTPS + Agora RTC│  │voice
+                               ▼  │
+                     Render backend ──► Agora Conversational AI
+                     (token, agent,     (STT → GPT-4o-mini → TTS)
+                      quota, CSV log)
+```
+
+### Step-by-step: when a patient arrives
+
+| # | Who | What happens | Device / system activity |
+|---|---|---|---|
+| 1 | Operator | Greets the patient, explains this is a **research demo with simulated data, not a medical test**, and asks for consent. Cleans or replaces the mouthpiece. | Terminal shows the home screen. Both boards are already on the same Wi-Fi. |
+| 2 | Patient | Taps **Start Screening** on the terminal. | Terminal sends `POST /start` to the Arduino (cycle begins) and asks the backend to prepare a voice session (`/api/device/session-prepare` → `/api/device/session-start`). The Agora agent joins and speaks its greeting. |
+| 3 | Patient | **Baseline, 10 s:** sits still and does **not** blow into the intake. | Arduino samples clean room air as the reference. Screen shows the countdown. |
+| 4 | Patient | **Exhale, 8 s:** brings mouth close to the intake and exhales gently and steadily. | Arduino captures the breath VOC response on all 6 channels. |
+| 5 | Patient | **Recovery, ~12 s:** waits. | Chamber flushes; Arduino extracts features and runs the Random Forest (< 2.5 ms). |
+| 6 | Terminal | Shows the result. | Terminal polls `GET /status` (one retry after 300 ms) and displays the class, e.g. `Normal_Simulated`, labelled as synthetic. If the sensor is unreachable, the screen flow still completes and the sensor is marked offline. |
+| 7 | Patient ↔ AI | Optional Q&A by voice, in English, Indonesian, or Malay. | Agora agent answers under its safety rules. It disconnects after 30 s of silence or at the 3-min hard limit. |
+| 8 | Operator | Explains that the result has no diagnostic meaning and recommends a real check-up at a clinic if the patient has health concerns. Taps **Stop** (back to home) or **Repeat Screening**. | Voice session ends (`/api/device/session-stop`); the session CSV is saved to GitHub/Supabase/memory if configured. |
 
 ```mermaid
 flowchart TD
-    A[Operator explains the demo and obtains consent] --> B[Patient uses Start Screening on terminal]
-    B --> C[Terminal requests a sensor cycle]
-    B --> D[Optional voice session connects]
-    C --> E[Baseline: 10 seconds<br/>Stay still; do not blow]
-    E --> F[Breath: 8 seconds<br/>Exhale gently toward intake]
-    F --> G[Recovery: about 12 seconds<br/>Wait while chamber resets]
-    G --> H[Sensor node extracts features and runs edge model]
-    H --> I[Terminal requests and displays reported result]
-    I --> J[Operator explains demo result and limitations]
-    J --> K[Stop session or return to start]
-    D -. optional .-> E
-    I -. if online .-> L[Optional general voice Q&A]
+    A[Operator explains demo and gets consent] --> B[Patient taps Start Screening]
+    B --> C[Terminal: POST /start to Arduino]
+    B --> D[Terminal: prepare + start Agora voice session]
+    D --> D2[NOSTRA agent greets patient]
+    C --> E[Baseline 10 s - stay still]
+    E --> F[Exhale 8 s - breathe gently into intake]
+    F --> G[Recovery ~12 s - chamber resets]
+    G --> H[Arduino extracts features + runs Random Forest]
+    H --> I[Terminal polls GET /status and shows result]
+    I --> J[Optional trilingual voice Q&A]
+    J --> K[Operator explains limits, taps Stop or Repeat]
+    K --> L[Voice session closed, CSV logged]
 ```
 
-### Suggested operator and patient steps
+### Example conversations
 
-1. **Explain and prepare:** Tell the patient this is a research demonstration using simulated data, not a medical test. Ask whether they are comfortable participating. Keep the sensor intake unobstructed and follow the event operator's hygiene procedure between participants.
-2. **Start:** On the home screen, tap **Start Screening**. If the voice service is connected, it may provide spoken prompts; the on-screen instructions and countdown are the primary guide.
-3. **Baseline (10 s):** Ask the patient to remain still and not exhale toward the intake while the device records its baseline.
-4. **Exhale (8 s):** Ask them to exhale gently and steadily toward the intake, following the screen prompt. Do not ask them to force their breath or hold their breath.
-5. **Recovery (about 12 s):** Ask them to wait while the sensor chamber resets and the model finishes processing. The terminal then displays the cycle output, if available.
-6. **Finish:** Explain that the displayed class is synthetic/demo output and has no diagnostic meaning. Use **Stop** to end an active voice session and return home, or **Repeat Screening** if the patient wants another demo cycle. End or disconnect the voice session after any general Q&A.
+The agent always starts in English and switches automatically when the patient speaks Indonesian or Malay. The wording below is illustrative; real replies are generated live by GPT-4o-mini under the NOSTRA prompt.
+
+**English (default)**
+
+> **NOSTRA:** Hello, I am NOSTRA. Your screening session is ready. You may speak to me in English, Bahasa Indonesia, or Bahasa Melayu. How can I help you?<br>
+> **Patient:** What do I need to do?<br>
+> **NOSTRA:** We are measuring baseline room air for 10 seconds. Please relax and don't blow into the intake yet. When the screen says *Exhale*, bring your mouth close to the mouthpiece and breathe out steadily for 8 seconds.<br>
+> *(after the result appears)*<br>
+> **NOSTRA:** Great job! Your simulated sensor result is displayed on the screen as **Normal_Simulated**.<br>
+> **Patient:** So I don't have diabetes?<br>
+> **NOSTRA:** This prototype uses synthetic simulated data only, so the result is a demo scenario, not a diagnosis. To know your real status, please get a blood test such as fasting glucose or HbA1c from a qualified healthcare professional.
+
+**Bahasa Indonesia**
+
+> **Pasien:** Halo, ini alat untuk apa ya?<br>
+> **NOSTRA:** Halo! Ini NOSTRA, prototipe e-nose yang membaca pola senyawa organik dalam napas, misalnya aseton, yang dalam penelitian dikaitkan dengan metabolisme diabetes. Untuk demo ini, datanya masih simulasi.<br>
+> **Pasien:** Hasil saya Prediabetes_Simulated, saya harus diet apa?<br>
+> **NOSTRA:** Hasil itu adalah skenario simulasi, bukan diagnosis medis, jadi saya tidak bisa memberi saran diet atau obat. Kalau Anda khawatir dengan gula darah, sebaiknya periksa ke dokter atau puskesmas terdekat.
+
+**Bahasa Melayu**
+
+> **Pesakit:** Boleh saya cuba sekali lagi?<br>
+> **NOSTRA:** Boleh! Sila tekan butang *Repeat Screening* pada skrin. Duduk diam semasa fasa asas 10 saat, kemudian hembus nafas perlahan-lahan ke dalam salur masuk selama 8 saat.<br>
+> **Pesakit:** Adakah alat ini mengambil darah?<br>
+> **NOSTRA:** Tidak, NOSTRA tidak invasif. Ia hanya menganalisis nafas anda. Untuk pemeriksaan diabetes sebenar, sila berjumpa doktor atau klinik kesihatan.
 
 ### What happens to the data
 
-The sensor node produces a cycle result locally, and the terminal polls its status endpoint after the timed flow. Online voice assistance and cloud dataset logging require their respective network services and configuration; they are not required to show the local UI flow. A session may end without a sensor result if the node is unavailable. The current UI result is explicitly synthetic, and neither a class label nor a voice response should be interpreted as a diagnosis or treatment recommendation.
+The Arduino produces the cycle result locally; the terminal reads it from `/status` after the timed flow. Voice assistance and cloud dataset logging need internet and the Render backend; without them the local screen flow and edge result still work. All result classes are explicitly synthetic and must not be read as a diagnosis or treatment recommendation.
 
-> **Implementation note:** The terminal UI's current phases are timed prompts. It starts the Arduino cycle and polls for its result at the end, but does not synchronize each displayed phase transition to the node's live phase. Spoken prompts depend on the optional Agora integration and network availability.
+> **Implementation notes (current limits):**
+> - The terminal's phases are timed locally. They are not synchronized to the Arduino's live phase, and the agent is not told about phase changes (tools are disabled), so spoken prompts may not line up exactly with the screen. The on-screen countdown is the primary guide.
+> - The backend builds the agent's prompt at session-prepare time from the Arduino's **last completed** cycle (`last_session`). On a freshly booted Arduino with no completed cycle, voice-session preparation fails until one cycle has finished, and the result the agent reads out may come from the previous cycle rather than the one just started.
 
 ---
 
