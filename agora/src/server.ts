@@ -30,7 +30,7 @@ const appCertificate = required("AGORA_APP_CERTIFICATE");
 const deviceApiKey = required("DEVICE_API_KEY");
 const sensorUrl = required("NOSTRA_SENSOR_URL").replace(/\/$/, "");
 const sensorSecret = required("NOSTRA_SENSOR_SECRET");
-const port = Number(process.env.PORT ?? 8787);
+const port = Number(process.env.PORT || 10000);
 const language = (process.env.AGORA_LANGUAGE ?? "en-US") as "en-US";
 const sttLanguage = process.env.NOSTRA_STT_LANGUAGE ?? "en";
 const area = process.env.AGORA_AREA === "EU" ? Area.EU : Area.US;
@@ -391,6 +391,18 @@ function agentInstructions(result: ReturnType<typeof sensorSnapshot>) {
     "Answer follow-up questions politely, calmly, and concisely in the user's preferred language (English, Indonesian, or Malay)."
   ].join("\n");
 }
+
+server.get("/", (_req, res) => res.json({
+  service: "NOSTRA Breath Screening & Agora AI Backend",
+  status: "ONLINE",
+  version: "1.0.0",
+  endpoints: {
+    health: "/health",
+    quota: "/api/quota",
+    sessions: "/api/database/sessions",
+    csvBulk: "/api/database/csv-bulk"
+  }
+}));
 
 server.get("/health", (_req, res) => res.json({ ok: true, service: "nostra-agora-agent" }));
 
