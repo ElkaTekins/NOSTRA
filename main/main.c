@@ -138,7 +138,12 @@ void app_main(void)
         return;
     }
     ESP_ERROR_CHECK(iris_screen_mirror_init());
-    ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
+    const esp_err_t start_err = esp_gsp_esp_lcd_start(&config, &display, &application.ui);
+    if (start_err != ESP_OK) {
+        /* Do not abort: a crash here boot-loops the device. */
+        ESP_LOGE(TAG, "GSP display start failed (0x%x); Recovery RPC remains active", start_err);
+        return;
+    }
     ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
     ESP_ERROR_CHECK(app_nostra_create(application.ui, &application.controller));
 

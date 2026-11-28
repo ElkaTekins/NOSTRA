@@ -7,5 +7,7 @@ dependencies:
     version: "*"
     override_path: "../../../submodule/esp-mosaico-utils/ESP-Iris/components/esp_iris"
   espressif/esp-gsp: "==1.5.1"
+  # 1.2.x changed the TE/GRAM push path; every frame failed on this board.
+  espressif/esp_display_present: "==1.1.2"
   # The BSP display adapter uses headers deprecated by LVGL 9.6.
   lvgl/lvgl: "==9.5.0"
