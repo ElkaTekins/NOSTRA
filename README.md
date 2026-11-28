@@ -14,14 +14,23 @@ NOSTRA is a next-generation **Full-Edge Non-Invasive Breath Screening and Intera
 
 > *"What if checking for diabetes were as easy as breathing?"*
 
-According to the **National Health and Morbidity Survey (NHMS) 2023** and the [International Diabetes Federation (IDF) Diabetes Atlas for Malaysia](https://diabetesatlas.org/data-by-location/country/malaysia/):
-* **15.6% Prevalence:** Approximately **1 in 6 Malaysian adults** lives with diabetes.
-* **The Silent Epidemic:** Almost **4 in 10** adults with diabetes are completely unaware of their condition. Among young adults aged 18 to 29, **over 80%** are unaware.
-* **Economic & Human Cost:** Diabetes directly costs Malaysia **~RM4.38 billion annually** in healthcare expenditure. By the time symptoms appear, irreversible microvascular damage to the eyes (retinopathy), kidneys (nephropathy), and heart has often already started.
-* **Healthcare Reach & Screening Bottlenecks:** While proactive screening initiatives like *PeKa B40* exist (6.74 million eligible), only ~2.1 million have utilized it. The primary hurdles are:
-  1. **Elderly Accessibility:** Malaysia transitions to an ageing society by 2030 (pop. $\ge 60$ exceeds 15%).
-  2. **Remote & Hard-to-Reach Communities:** Rural Sabah and Sarawak face sparse clinical access, limited internet connectivity, and periodic suspension of services such as the Flying Doctor Service.
-  3. **Invasive & Costly Screening:** Conventional screening mandates finger-pricks, venipuncture blood draws, single-use test strips, trained clinical staff, and clinic visits.
+According to the official **National Health and Morbidity Survey (NHMS) 2023** released by Malaysia's Ministry of Health (KKM) and the [International Diabetes Federation (IDF) Diabetes Atlas for Malaysia](https://diabetesatlas.org/data-by-location/country/malaysia/):
+
+* **High Adult Prevalence (15.6% – 21.1%):** 
+  * National health surveillance (NHMS 2023) records **15.6%** (~1 in 6 Malaysian adults living with diabetes).
+  * Global age-standardized estimates by the **IDF Diabetes Atlas** place Malaysian adult prevalence even higher at **21.1%** (~4.75 million adults), marking Malaysia as having one of the highest diabetes rates in Southeast Asia.
+* **The Silent Epidemic (Up to 50.4% Undiagnosed):** 
+  * Nationally, nearly **4 in 10** adults are completely unaware of their condition.
+  * The **IDF Atlas estimates that 50.4% (half of all cases)** remain entirely undiagnosed.
+  * Alarmingly, among young adults aged 18 to 29, **over 80%** of those with diabetes do not know they have it.
+* **Economic & Human Cost:** 
+  * Direct healthcare expenditure reaches **~RM4.38 billion annually**, with IDF estimating an annual direct cost of **~USD 2,179 (~RM 10,200+) per person** living with diabetes.
+  * By the time classic symptoms or clinical complications trigger a doctor visit, irreversible microvascular damage to the retina (diabetic retinopathy), kidneys (nephropathy), and cardiovascular system has often already started.
+* **Healthcare Reach & Screening Bottlenecks:** 
+  * Proactive government schemes such as *PeKa B40* cover 6.74 million eligible citizens, yet **only ~2.1 million have utilized it since 2019** — leaving over 4.6 million high-risk individuals unscreened.
+  * **Elderly Population Barrier:** Malaysia officially transitions into an ageing nation by 2030 (population aged $\ge 60$ exceeding 15%).
+  * **Geographic Inequality:** Rural communities in Sabah and Sarawak face remote clinic distances, limited internet infrastructure, and periodic suspensions of critical outreach like the Flying Doctor Service.
+  * **Invasive Friction:** Current gold standards mandate painful finger-pricks, blood draws, recurring test-strip expenses, trained clinical phlebotomists, and travel to physical healthcare facilities.
 
 ### The Science: Breath Acetone Biomarkers
 When cellular glucose uptake is impaired due to insulin deficiency or resistance, the human body metabolizes fats, yielding ketone bodies. **Acetone** evaporates readily into alveolar breath:
