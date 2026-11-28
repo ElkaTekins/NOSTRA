@@ -13,11 +13,24 @@
 
 static const char *TAG = "app_hello";
 
+/*
+ * Screening state machine. Everything here runs on the GSP render task, so
+ * nothing in this file may block: Arduino and backend traffic is queued to the
+ * app_sensor / app_rtc worker tasks and their results are picked up by the tick.
+ */
+#define TICK_MS              250
+#define TICKS_PER_SECOND     (1000 / TICK_MS)
+#define BASELINE_SECONDS     10   /* must match BASELINE_MS on the Arduino */
+#define BREATH_SECONDS       8    /* must match BREATH_MS */
+#define RECOVERY_SECONDS     13   /* Arduino RECOVERY_MS is 12 s; +1 s margin */
+#define RESULT_WAIT_TICKS    (8 * TICKS_PER_SECOND) /* give up on the node after 8 s */
+
 struct app_nostra {
     esp_gsp_handle_t ui;
     nostra_phase_t phase;
     void *timer;
-    uint32_t phase_time_left;
+    uint32_t ticks_left;       /* remaining ticks in the current phase */
+    bool awaiting_result;      /* recovery finished, waiting for app_sensor */
     nostra_result_t result;
     bool wifi_ok;
     bool sensor_ok;
@@ -39,35 +52,66 @@ static void show_page(struct app_nostra *state, int page_idx)
     remember_error(state, gsp_nostra_result_page_set_visible(state->ui, page_idx == 2));
 }
 
+static const char *class_wire_name(nostra_class_t model_class)
+{
+    switch (model_class) {
+    case NOSTRA_CLASS_NORMAL:
+        return "Normal_Simulated";
+    case NOSTRA_CLASS_PREDIABETES:
+        return "Prediabetes_Simulated";
+    case NOSTRA_CLASS_DIABETES:
+        return "Diabetes_Simulated";
+    default:
+        return NULL;
+    }
+}
+
+static void stop_timer(struct app_nostra *state)
+{
+    if (state->timer) {
+        esp_gsp_timer_delete(state->ui, state->timer);
+        state->timer = NULL;
+    }
+}
+
+static void show_countdown(struct app_nostra *state)
+{
+    char count_str[8];
+    const unsigned seconds = (state->ticks_left + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
+    snprintf(count_str, sizeof(count_str), "%u", seconds);
+    remember_error(state, gsp_nostra_count_label_set_text(state->ui, count_str));
+}
+
 static void start_measure_phase(struct app_nostra *state, nostra_phase_t phase)
 {
     state->phase = phase;
+    /* Keep the voice agent in step with the screen (queued, non-blocking). */
     switch (phase) {
     case NOSTRA_PHASE_BASELINE:
-        state->phase_time_left = 10;
+        app_rtc_notify_phase("baseline");
+        state->ticks_left = BASELINE_SECONDS * TICKS_PER_SECOND;
         remember_error(state, gsp_nostra_phase_label_set_text(state->ui, "BASELINE"));
         remember_error(state, gsp_nostra_phase_prompt_set_text(state->ui, "Measuring baseline air..."));
         remember_error(state, gsp_nostra_phase_subprompt_set_text(state->ui, "Please remain still. Do not breathe into sensor."));
         break;
     case NOSTRA_PHASE_BREATH:
-        state->phase_time_left = 8;
+        app_rtc_notify_phase("breath");
+        state->ticks_left = BREATH_SECONDS * TICKS_PER_SECOND;
         remember_error(state, gsp_nostra_phase_label_set_text(state->ui, "BREATHE"));
         remember_error(state, gsp_nostra_phase_prompt_set_text(state->ui, "Breathe out gently..."));
         remember_error(state, gsp_nostra_phase_subprompt_set_text(state->ui, "Direct breath steadily toward sensor intake."));
         break;
     case NOSTRA_PHASE_RECOVERY:
-        state->phase_time_left = 13;
+        app_rtc_notify_phase("recovery");
+        state->ticks_left = RECOVERY_SECONDS * TICKS_PER_SECOND;
         remember_error(state, gsp_nostra_phase_label_set_text(state->ui, "RECOVERY"));
         remember_error(state, gsp_nostra_phase_prompt_set_text(state->ui, "Recovering chamber..."));
         remember_error(state, gsp_nostra_phase_subprompt_set_text(state->ui, "Analyzing sample metrics & chamber reset."));
         break;
     default:
-        break;
+        return;
     }
-
-    char count_str[8];
-    snprintf(count_str, sizeof(count_str), "%u", (unsigned)state->phase_time_left);
-    remember_error(state, gsp_nostra_count_label_set_text(state->ui, count_str));
+    show_countdown(state);
 }
 
 static void display_result(struct app_nostra *state)
@@ -75,6 +119,7 @@ static void display_result(struct app_nostra *state)
     state->phase = NOSTRA_PHASE_COMPLETE;
     show_page(state, 2);
 
+    const bool has = state->result.model_class != NOSTRA_CLASS_UNKNOWN;
     const char *class_str = "NO RESULT";
     switch (state->result.model_class) {
     case NOSTRA_CLASS_NORMAL:
@@ -91,75 +136,104 @@ static void display_result(struct app_nostra *state)
     }
     remember_error(state, gsp_nostra_model_class_title_set_text(state->ui, class_str));
 
+    /* Never show placeholder numbers next to "NO RESULT". */
     char score_buf[64];
-    snprintf(score_buf, sizeof(score_buf), "RF votes: %.3f | Quality: %s",
-             state->result.vote_share,
-             state->result.quality[0] ? state->result.quality : "SIMULATED");
+    if (has) {
+        snprintf(score_buf, sizeof(score_buf), "RF votes: %.3f", state->result.vote_share);
+    } else {
+        snprintf(score_buf, sizeof(score_buf), "Sensor unavailable - tap Repeat");
+    }
     remember_error(state, gsp_nostra_score_text_set_text(state->ui, score_buf));
 
-    char rh_buf[16];
-    snprintf(rh_buf, sizeof(rh_buf), "%.1f%%", state->result.rh);
-    remember_error(state, gsp_nostra_rh_stat_set_text(state->ui, rh_buf));
+    char buf[16];
+    if (has) {
+        snprintf(buf, sizeof(buf), "%.1f%%", state->result.rh);
+    } else {
+        strlcpy(buf, "--", sizeof(buf));
+    }
+    remember_error(state, gsp_nostra_rh_stat_set_text(state->ui, buf));
+    if (has) {
+        snprintf(buf, sizeof(buf), "%.1fC", state->result.temp_c);
+    } else {
+        strlcpy(buf, "--", sizeof(buf));
+    }
+    remember_error(state, gsp_nostra_temp_stat_set_text(state->ui, buf));
+    if (has) {
+        snprintf(buf, sizeof(buf), "%u", (unsigned)state->result.samples);
+    } else {
+        strlcpy(buf, "--", sizeof(buf));
+    }
+    remember_error(state, gsp_nostra_sample_stat_set_text(state->ui, buf));
+}
 
-    char temp_buf[16];
-    snprintf(temp_buf, sizeof(temp_buf), "%.1fC", state->result.temp_c);
-    remember_error(state, gsp_nostra_temp_stat_set_text(state->ui, temp_buf));
+static void begin_result_wait(struct app_nostra *state)
+{
+    state->awaiting_result = true;
+    state->ticks_left = RESULT_WAIT_TICKS;
+    remember_error(state, gsp_nostra_phase_label_set_text(state->ui, "ANALYZING"));
+    remember_error(state, gsp_nostra_phase_prompt_set_text(state->ui, "Reading the result..."));
+    remember_error(state, gsp_nostra_phase_subprompt_set_text(state->ui, "Edge AI model is classifying your breath pattern."));
+    remember_error(state, gsp_nostra_count_label_set_text(state->ui, "..."));
+    if (app_sensor_request_result_async() != ESP_OK) {
+        ESP_LOGW(TAG, "Result fetch not queued");
+    }
+}
 
-    char sample_buf[16];
-    snprintf(sample_buf, sizeof(sample_buf), "%u", (unsigned)state->result.samples);
-    remember_error(state, gsp_nostra_sample_stat_set_text(state->ui, sample_buf));
+static void finish_with(struct app_nostra *state, const nostra_result_t *fresh)
+{
+    state->awaiting_result = false;
+    stop_timer(state);
+    if (fresh) {
+        state->result = *fresh;
+        state->sensor_ok = true;
+        app_rtc_notify_result(class_wire_name(fresh->model_class), fresh->vote_share,
+                              fresh->quality, fresh->session_id);
+    } else {
+        state->sensor_ok = false;
+        state->result.model_class = NOSTRA_CLASS_UNKNOWN;
+        state->result.vote_share = 0.0f;
+        app_rtc_notify_result(NULL, 0.0f, NULL, NULL);
+    }
+    display_result(state);
 }
 
 static void timer_tick(esp_gsp_handle_t ui, void *ctx)
 {
+    (void)ui;
     struct app_nostra *state = ctx;
-    if (!state) {
-        return;
+    if (!state || state->phase < NOSTRA_PHASE_BASELINE || state->phase > NOSTRA_PHASE_RECOVERY) {
+        return; /* idle/complete, or a late callback from a deleted timer */
     }
-    if (state->phase == NOSTRA_PHASE_IDLE || state->phase == NOSTRA_PHASE_COMPLETE) {
+
+    if (state->awaiting_result) {
+        nostra_result_t fresh;
+        const app_sensor_fetch_t fetch = app_sensor_take_result(&fresh);
+        if (fetch == APP_SENSOR_FETCH_OK) {
+            finish_with(state, &fresh);
+        } else if (fetch == APP_SENSOR_FETCH_NO_RESULT || state->ticks_left <= 1) {
+            ESP_LOGW(TAG, "No fresh sensor result (%s)",
+                     fetch == APP_SENSOR_FETCH_NO_RESULT ? "node reported none" : "timed out");
+            finish_with(state, NULL);
+        } else {
+            state->ticks_left--;
+        }
         return;
     }
 
-    if (state->phase_time_left > 1) {
-        state->phase_time_left--;
-        char count_str[8];
-        snprintf(count_str, sizeof(count_str), "%u", (unsigned)state->phase_time_left);
-        remember_error(state, gsp_nostra_count_label_set_text(ui, count_str));
+    if (state->ticks_left > 1) {
+        state->ticks_left--;
+        if (state->ticks_left % TICKS_PER_SECOND == 0) {
+            show_countdown(state);
+        }
         return;
     }
 
-    // Step transition
     if (state->phase == NOSTRA_PHASE_BASELINE) {
         start_measure_phase(state, NOSTRA_PHASE_BREATH);
     } else if (state->phase == NOSTRA_PHASE_BREATH) {
         start_measure_phase(state, NOSTRA_PHASE_RECOVERY);
-    } else if (state->phase == NOSTRA_PHASE_RECOVERY) {
-        if (state->timer) {
-            esp_gsp_timer_delete(ui, state->timer);
-            state->timer = NULL;
-        }
-
-        // Fetch final sensor result from Arduino UNO R4 if available (with 1 retry if node is concluding inference)
-        nostra_result_t polled_result;
-        bool has_result = false;
-        esp_err_t poll_err = app_sensor_poll_status(NULL, &polled_result, &has_result);
-        if ((poll_err != ESP_OK || !has_result)) {
-            // Give Arduino 300ms if inference just completed at the edge of the 12th second
-            vTaskDelay(pdMS_TO_TICKS(300));
-            poll_err = app_sensor_poll_status(NULL, &polled_result, &has_result);
-        }
-
-        if (poll_err == ESP_OK && has_result) {
-            state->result = polled_result;
-            state->sensor_ok = true;
-        } else {
-            ESP_LOGW(TAG, "Sensor poll failed or no result (err=%s has=%d)",
-                     esp_err_to_name(poll_err), has_result);
-            state->sensor_ok = false;
-            /* Keep default/previous result — still show something on screen. */
-        }
-
-        display_result(state);
+    } else {
+        begin_result_wait(state);
     }
 }
 
@@ -171,32 +245,24 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
     }
 
     if (gsp_nostra_event_is_start_screening(event) || gsp_nostra_event_is_repeat_screening(event)) {
+        stop_timer(state);
+        state->awaiting_result = false;
+
+        /* Voice session first, so the baseline event is queued behind it.
+         * A repeat screening reuses a session that is still open. */
+        if (app_rtc_connect() != ESP_OK) {
+            ESP_LOGW(TAG, "Voice session not queued (guidance unavailable)");
+        }
+        /* POST /start runs on the sensor task; the countdown starts right away. */
+        state->sensor_ok = app_sensor_start_cycle_async() == ESP_OK;
+        if (!state->sensor_ok) {
+            ESP_LOGW(TAG, "Sensor start not queued; this cycle will show NO RESULT");
+        }
+
         show_page(state, 1);
         start_measure_phase(state, NOSTRA_PHASE_BASELINE);
 
-        // Trigger physical/virtual sensor cycle on Arduino UNO R4
-        esp_err_t sensor_err = app_sensor_start_cycle();
-        if (sensor_err != ESP_OK) {
-            ESP_LOGW(TAG, "Sensor start_cycle failed: %s (continuing with UI countdown)",
-                     esp_err_to_name(sensor_err));
-            state->sensor_ok = false;
-        } else {
-            state->sensor_ok = true;
-        }
-
-        // Start voice guidance RTC audio session
-        esp_err_t rtc_err = app_rtc_connect();
-        if (rtc_err != ESP_OK) {
-            ESP_LOGW(TAG, "RTC connect failed: %s (voice guidance unavailable)",
-                     esp_err_to_name(rtc_err));
-            /* Non-fatal: screening continues without voice guidance. */
-        }
-
-        if (state->timer) {
-            esp_gsp_timer_delete(ui, state->timer);
-            state->timer = NULL;
-        }
-        state->timer = esp_gsp_timer_create(ui, 1000, timer_tick, state);
+        state->timer = esp_gsp_timer_create(ui, TICK_MS, timer_tick, state);
         if (!state->timer) {
             ESP_LOGE(TAG, "Failed to create phase countdown timer");
             remember_error(state, ESP_GSP_ERR_NO_MEM);
@@ -205,10 +271,8 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
     }
 
     if (gsp_nostra_event_is_stop_session(event)) {
-        if (state->timer) {
-            esp_gsp_timer_delete(ui, state->timer);
-            state->timer = NULL;
-        }
+        stop_timer(state);
+        state->awaiting_result = false;
         app_rtc_disconnect();
         state->phase = NOSTRA_PHASE_IDLE;
         show_page(state, 0);
@@ -266,7 +330,7 @@ esp_gsp_err_t app_nostra_read(app_nostra_handle_t handle, app_nostra_snapshot_t 
     *out = (app_nostra_snapshot_t){
         .phase = handle->phase,
         .phase_elapsed_ms = 0,
-        .phase_duration_ms = handle->phase_time_left * 1000,
+        .phase_duration_ms = handle->ticks_left * TICK_MS,
         .result = handle->result,
         .wifi_connected = handle->wifi_ok,
         .sensor_connected = handle->sensor_ok,

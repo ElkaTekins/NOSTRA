@@ -16,10 +16,6 @@ services:
         sync: false
       - key: DEVICE_API_KEY
         sync: false
-      - key: NOSTRA_SENSOR_URL
-        sync: false
-      - key: NOSTRA_SENSOR_SECRET
-        sync: false
       - key: AGORA_AREA
         value: US
       - key: AGORA_LANGUAGE

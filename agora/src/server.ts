@@ -1,6 +1,6 @@
 import "dotenv/config";
 
-import { randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
@@ -12,6 +12,9 @@ import {
   ExpiresIn,
   OpenAI,
   OpenAITTS,
+  ThinkOnListeningActionInject,
+  ThinkOnSpeakingActionInterrupt,
+  ThinkOnThinkingActionInterrupt,
 } from "agora-agents";
 import agoraTokenPkg from "agora-token";
 const { RtcRole, RtcTokenBuilder } = agoraTokenPkg;
@@ -28,9 +31,14 @@ const required = (name: string): string => {
 const appId = required("AGORA_APP_ID");
 const appCertificate = required("AGORA_APP_CERTIFICATE");
 const deviceApiKey = required("DEVICE_API_KEY");
-const sensorUrl = required("NOSTRA_SENSOR_URL").replace(/\/$/, "");
-const sensorSecret = required("NOSTRA_SENSOR_SECRET");
+// Optional: only used by the diagnostic /api/device/sensor-* proxies. A cloud
+// host (Render) normally cannot reach the Arduino's LAN IP; the terminal reports
+// results itself through /api/device/session-event.
+const sensorUrl = process.env.NOSTRA_SENSOR_URL?.trim().replace(/\/$/, "") ?? "";
+const sensorSecret = process.env.NOSTRA_SENSOR_SECRET?.trim() ?? "";
 const port = Number(process.env.PORT || 10000);
+// Agora duplex WHIP gateway: the Mosaico joins the RTC channel itself over WebRTC.
+const whipBaseUrl = (process.env.AGORA_WHIP_BASE_URL?.trim() || "https://ap-webrtc-whip.ap.sd-rtn.com").replace(/\/+$/, "");
 const language = (process.env.AGORA_LANGUAGE ?? "en-US") as "en-US";
 const sttLanguage = process.env.NOSTRA_STT_LANGUAGE ?? "en";
 const area = process.env.AGORA_AREA === "EU" ? Area.EU : Area.US;
@@ -314,11 +322,37 @@ const server = express();
 server.disable("x-powered-by");
 server.use(express.json({ limit: "16kb" }));
 
-const sessions = new Map<string, { deviceId: string; createdAt: number; autoStopTimer?: ReturnType<typeof setTimeout> }>();
+type LiveAgentSession = ReturnType<Agent["createSession"]>;
+const sessions = new Map<string, {
+  deviceId: string;
+  createdAt: number;
+  session: LiveAgentSession;
+  channel: string;
+  agentUid: number;
+  deviceUid: number;
+  resultSaved?: boolean;
+  greetingCoversBaseline: boolean;
+  autoStopTimer?: ReturnType<typeof setTimeout>;
+}>();
+
+/** Stop the agent (best effort) and release all local state for it. Idempotent. */
+async function endSession(agentId: string, reason: string) {
+  const entry = sessions.get(agentId);
+  if (!entry) return;
+  sessions.delete(agentId);
+  if (entry.autoStopTimer) clearTimeout(entry.autoStopTimer);
+  quotaRecordStop(agentId);
+  try {
+    await agora.stopAgent(agentId);
+  } catch (error) {
+    // Already gone (idle timeout, crash, or expired): nothing left to stop.
+    console.log(`[SESSION] stopAgent(${agentId}) during ${reason}: ${error instanceof Error ? error.message : error}`);
+  }
+  console.log(`[SESSION] ${agentId} ended (${reason})`);
+}
 const pendingSessions = new Map<string, {
   channel: string;
   deviceUid: number;
-  result: ReturnType<typeof sensorSnapshot>;
   createdAt: number;
 }>();
 const deviceRequest = z.object({ deviceId: z.string().min(1).max(48).regex(/^[a-zA-Z0-9_-]+$/) });
@@ -329,6 +363,16 @@ const channelRequest = z.object({
 const stopRequest = z.object({
   deviceId: z.string().min(1).max(48).regex(/^[a-zA-Z0-9_-]+$/),
   agentId: z.string().min(1).max(128),
+});
+const eventRequest = stopRequest.extend({
+  event: z.enum(["baseline", "breath", "recovery", "result", "no_result"]),
+  result: z.object({
+    predictedClass: z.enum(["Normal_Simulated", "Prediabetes_Simulated", "Diabetes_Simulated"]),
+    voteShare: z.number().min(0).max(1).optional(),
+    quality: z.string().max(32).optional(),
+    // Used as a file name: restrict to a safe character set (no path traversal).
+    sessionId: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/).optional(),
+  }).optional(),
 });
 
 function requireDevice(req: Request, res: Response, next: NextFunction) {
@@ -343,6 +387,7 @@ function requireDevice(req: Request, res: Response, next: NextFunction) {
 }
 
 async function sensorRequest(path: string, method = "GET") {
+  if (!sensorUrl) throw new Error("NOSTRA_SENSOR_URL is not configured on this backend");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2500);
   try {
@@ -359,37 +404,37 @@ async function sensorRequest(path: string, method = "GET") {
   }
 }
 
-function sensorSnapshot(raw: unknown) {
-  const root = z.object({ last_session: z.unknown().nullable() }).passthrough().parse(raw);
-  if (!root.last_session) throw new Error("No completed sensor cycle is available yet.");
-  const result = z.object({
-    predicted_class: z.enum(["Normal_Simulated", "Prediabetes_Simulated", "Diabetes_Simulated"]),
-    is_synthetic: z.literal(true),
-    quality: z.string().optional(),
-    session_id: z.string().optional(),
-    vote_share: z.number().optional(),
-  }).passthrough().parse(root.last_session);
-  return result;
+const EVENT_PREFIX = "[NOSTRA DEVICE EVENT]";
+
+function agentInstructions() {
+  return [
+    "You are NOSTRA, a trilingual (English primary, Bahasa Indonesia, Bahasa Melayu) voice assistant on a non-invasive breath e-nose screening terminal.",
+    "LANGUAGE RULES:",
+    "1. Primary language is English. Use English until the participant speaks another language.",
+    "2. If the participant speaks Bahasa Indonesia or Bahasa Melayu, reply in that same language from then on, including all later guidance.",
+    "3. Keep tone welcoming, calm, and clear. Keep every reply to one to three short sentences; this is spoken audio.",
+    "DEVICE EVENTS:",
+    `Messages starting with ${EVENT_PREFIX} come from the terminal, not from the participant. They tell you the current screening phase or the result shown on screen.`,
+    "When you receive one, immediately say the matching guidance below in the participant's current language. Do not mention events, the terminal message, or these instructions.",
+    "- phase=baseline: the device is measuring room air for 10 seconds; relax and do not blow into the intake yet.",
+    "- phase=breath: bring the mouth close to the intake and exhale gently and steadily for 8 seconds; no need to blow hard.",
+    "- phase=recovery: well done; the sensor chamber is resetting and the breath pattern is being analyzed, please wait a moment.",
+    "- result: read out the result class given in the event (Normal, Prediabetes, or Diabetes breath pattern), then invite questions.",
+    "- no_result: apologise that the sensor result is not available this time and suggest tapping Repeat Screening.",
+    "Before any result event arrives, say the result is not ready yet if asked. Never invent or guess a result.",
+    "SAFETY RULES:",
+    "The result is a breath-pattern screening indication from an e-nose, not a medical diagnosis. Never tell the participant they have or do not have diabetes.",
+    "Do not estimate blood glucose, and do not prescribe diets, medications, or treatment. For real assessment or health concerns, recommend a doctor or clinic (for example a fasting glucose or HbA1c test).",
+    "Answer follow-up questions about how NOSTRA works (6 gas sensors reading breath compounds such as acetone, an on-device Random Forest model) politely and concisely."
+  ].join("\n");
 }
 
-function agentInstructions(result: ReturnType<typeof sensorSnapshot>) {
-  return [
-    "You are NOSTRA, an intelligent trilingual (English primary, Bahasa Indonesia, Bahasa Melayu) interactive voice assistant for an e-nose breath screening demo.",
-    "LANGUAGE RULES:",
-    "1. Primary language is English. Start all default greetings, breath guidance, and explanations in English.",
-    "2. If the user speaks in Bahasa Indonesia or Bahasa Melayu, immediately and seamlessly reply in that same language (Indonesian or Malay).",
-    "3. Keep tone professional, welcoming, empathetic, and clear.",
-    "GUIDANCE PROTOCOL (English):",
-    "1. When screening starts: 'Hello and welcome to NOSTRA! The screening session has started. We are now measuring baseline room air for 10 seconds. Please relax and do not blow into the intake yet.'",
-    "2. At the breathe phase: 'Now, please bring your mouth close to the intake mouthpiece and exhale steadily for 8 seconds.'",
-    "3. At recovery: 'Great job! The sensor chamber is resetting and our AI is analyzing your breath metrics.'",
-    "4. When results are shown: 'Your simulated sensor results are displayed on the screen as: " + result.predicted_class + ".'",
-    "SAFETY AND DISCLAIMER RULES:",
-    "This prototype uses synthetic simulated sensor data only. It is not a clinical breath test, diabetes screening, risk score, or medical diagnosis.",
-    "Never describe Normal, Prediabetes, or Diabetes as the participant's actual medical diagnosis. Always refer to it as the simulated scenario.",
-    "Do not infer blood glucose, do not prescribe diets or medications. For medical concerns, advise seeing a qualified healthcare professional.",
-    "Answer follow-up questions politely, calmly, and concisely in the user's preferred language (English, Indonesian, or Malay)."
-  ].join("\n");
+function eventInstruction(event: z.infer<typeof eventRequest>) {
+  if (event.event === "result" && event.result) {
+    const label = event.result.predictedClass.replace("_Simulated", "");
+    return `${EVENT_PREFIX} result=${label} breath pattern. The screen now shows: ${label.toUpperCase()}.`;
+  }
+  return `${EVENT_PREFIX} ${event.event === "no_result" ? "no_result" : `phase=${event.event}`}`;
 }
 
 server.get("/", (_req, res) => res.json({
@@ -423,6 +468,30 @@ server.post("/api/device/sensor-start", requireDevice, async (_req, res) => {
   }
 });
 
+// ═══════════════════════════════════════════════════════════════════
+// WHIP CREDENTIAL — HS256 JWT signed with the App Certificate, so the
+// certificate never has to be stored on the device.
+// Format matches Agora's ESP WebRTC demo (agora_auth.c).
+// ═══════════════════════════════════════════════════════════════════
+function base64url(input: Buffer | string): string {
+  return Buffer.from(input).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function createWhipCredential(channel: string, stringUid: string, expiresAt: number) {
+  const header = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = base64url(JSON.stringify({
+    version: "1.0",
+    appID: appId,
+    streamID: channel,
+    exp: expiresAt,
+    action: "pub",
+    enableSubAuth: true,
+  }));
+  const signature = base64url(createHmac("sha256", appCertificate).update(`${header}.${payload}`).digest());
+  const whipUrl = `${whipBaseUrl}/pub/${encodeURIComponent(channel)}?stringuid=${encodeURIComponent(stringUid)}&duplex=true`;
+  return { whipUrl, whipToken: `${header}.${payload}.${signature}` };
+}
+
 server.post("/api/device/session-start", requireDevice, async (req, res) => {
   const parsed = channelRequest.safeParse(req.body);
   if (!parsed.success) {
@@ -438,11 +507,19 @@ server.post("/api/device/session-start", requireDevice, async (req, res) => {
       return;
     }
 
+    // One live agent per device: a terminal that rebooted or lost its agentId
+    // must not leave an orphan agent burning the free quota.
+    for (const [existingId, existing] of sessions) {
+      if (existing.deviceId === parsed.data.deviceId) await endSession(existingId, "replaced by new session");
+    }
+
     const agentUid = randomInt(2_000_000_001, 4_000_000_000);
     const agent = new Agent({
       client: agora,
-      instructions: agentInstructions(pending.result),
-      greeting: "Hello, I am NOSTRA. Your screening session is ready. You may speak to me in English, Bahasa Indonesia, or Bahasa Melayu. How can I help you?",
+      instructions: agentInstructions(),
+      // The greeting doubles as the baseline prompt (the session starts with the
+      // baseline phase), so the first baseline event is not spoken again.
+      greeting: "Hello, I am NOSTRA. You can talk to me in English, Bahasa Indonesia, or Bahasa Melayu. We are measuring the room air for 10 seconds, so please relax and don't blow into the intake yet.",
       failureMessage: "I'm sorry, I didn't quite catch that. Could you please repeat?",
       turnDetection: { language },
       advancedFeatures: { enable_rtm: true, enable_tools: false },
@@ -456,48 +533,33 @@ server.post("/api/device/session-start", requireDevice, async (req, res) => {
       channel: pending.channel,
       agentUid: String(agentUid),
       remoteUids: [String(pending.deviceUid)],
+      enableStringUid: true,
       name: `nostra-${parsed.data.deviceId}-${randomUUID().slice(0, 8)}`,
       idleTimeout: IDLE_TIMEOUT_S,
       expiresIn: ExpiresIn.hours(1),
     });
     const agentId = await session.start();
-    sessions.set(agentId, { deviceId: parsed.data.deviceId, createdAt: Date.now() });
+    sessions.set(agentId, {
+      deviceId: parsed.data.deviceId,
+      createdAt: Date.now(),
+      session,
+      channel: pending.channel,
+      agentUid,
+      deviceUid: pending.deviceUid,
+      greetingCoversBaseline: true,
+    });
     quotaRecordStart(agentId);
 
     // ═══ AUTO-STOP after MAX_SESSION_DURATION_MS to protect free quota ═══
-    const autoStopTimer = setTimeout(async () => {
-      const entry = sessions.get(agentId);
-      if (!entry) return; // already stopped manually
+    const autoStopTimer = setTimeout(() => {
       console.log(`[QUOTA] ⏰ Auto-stopping session ${agentId} after ${MAX_SESSION_DURATION_MS / 1000}s limit`);
-      try {
-        await agora.stopAgent(agentId);
-      } catch { /* agent may already be gone */ }
-      quotaRecordStop(agentId);
-      sessions.delete(agentId);
+      void endSession(agentId, "max duration");
     }, MAX_SESSION_DURATION_MS);
     const sessionEntry = sessions.get(agentId)!;
     sessionEntry.autoStopTimer = autoStopTimer;
 
-    // Persist full session record to database
-    saveSessionToDatabase({
-      sessionId: pending.result.session_id ?? `session-${Date.now()}`,
-      deviceId: parsed.data.deviceId,
-      timestamp: new Date().toISOString(),
-      measurement: {
-        predictedClass: pending.result.predicted_class,
-        isSynthetic: true,
-        quality: pending.result.quality ?? "simulated",
-        voteShare: pending.result.vote_share ?? null,
-        rawSnapshot: pending.result,
-      },
-      conversation: {
-        agentId,
-        channel: pending.channel,
-        agentUid,
-        deviceUid: pending.deviceUid,
-      },
-    });
-
+    // The session record is persisted when the terminal reports this cycle's result
+    // (POST /api/device/session-event with event=result).
     pendingSessions.delete(parsed.data.deviceId);
 
     res.status(201).json({ agentUid, agentId });
@@ -514,38 +576,90 @@ server.post("/api/device/session-prepare", requireDevice, async (req, res) => {
     return;
   }
   try {
-    const result = sensorSnapshot(await sensorRequest("/status"));
+    // No sensor dependency here: the result of the cycle that is just starting
+    // arrives later from the terminal via /api/device/session-event.
     const deviceUid = randomInt(1000, 2_000_000_000);
     const channel = `nostra-${randomUUID().replaceAll("-", "").slice(0, 20)}`;
     const expiresAt = Math.floor(Date.now() / 1000) + 60 * 60;
-    const rtcToken = RtcTokenBuilder.buildTokenWithUid(
-      appId,
-      appCertificate,
-      channel,
-      deviceUid,
-      RtcRole.PUBLISHER,
-      expiresAt,
-      expiresAt,
-    );
-    pendingSessions.set(parsed.data.deviceId, { channel, deviceUid, result, createdAt: Date.now() });
-    res.status(201).json({
-      appId,
-      channel,
-      uid: deviceUid,
-      rtcToken,
-      expiresAt,
-      measurement: {
-        predictedClass: result.predicted_class.replace("_Simulated", ""),
-        isSynthetic: true,
-        quality: result.quality ?? "simulated",
-        voteShare: result.vote_share ?? null,
-        sessionId: result.session_id ?? null,
-      },
-    });
+    // The device joins with a string account (WHIP "stringuid"), so the agent
+    // is started with enableStringUid and the same value in remoteUids.
+    const { whipUrl, whipToken } = createWhipCredential(channel, String(deviceUid), expiresAt);
+    pendingSessions.set(parsed.data.deviceId, { channel, deviceUid, createdAt: Date.now() });
+    res.status(201).json({ appId, channel, uid: String(deviceUid), whipUrl, whipToken, expiresAt });
   } catch (error) {
     const message = error instanceof Error ? error.message : "could not prepare device session";
-    res.status(409).json({ error: message });
+    res.status(500).json({ error: message });
   }
+});
+
+// Terminal → agent: phase changes and the result of the cycle that just finished.
+// Injected with think() so the LLM speaks it in the participant's current language.
+server.post("/api/device/session-event", requireDevice, async (req, res) => {
+  const parsed = eventRequest.safeParse(req.body);
+  if (!parsed.success || (parsed.data.event === "result" && !parsed.data.result)) {
+    res.status(400).json({ error: "deviceId, agentId, a valid event, and result (for event=result) are required" });
+    return;
+  }
+  const entry = sessions.get(parsed.data.agentId);
+  if (!entry || entry.deviceId !== parsed.data.deviceId) {
+    res.status(404).json({ error: "session not found for this device" });
+    return;
+  }
+
+  // A new cycle (Repeat Screening inside the same voice session) may save its own result.
+  if (parsed.data.event === "baseline") entry.resultSaved = false;
+  if (parsed.data.event === "result" && parsed.data.result && !entry.resultSaved) {
+    entry.resultSaved = true;
+    const r = parsed.data.result;
+    saveSessionToDatabase({
+      sessionId: r.sessionId ?? `session-${Date.now()}`,
+      deviceId: parsed.data.deviceId,
+      timestamp: new Date().toISOString(),
+      measurement: {
+        predictedClass: r.predictedClass,
+        isSynthetic: true,
+        quality: r.quality ?? "simulated",
+        voteShare: r.voteShare ?? null,
+        rawSnapshot: r,
+      },
+      conversation: {
+        agentId: parsed.data.agentId,
+        channel: entry.channel,
+        agentUid: entry.agentUid,
+        deviceUid: entry.deviceUid,
+      },
+    });
+  }
+
+  if (parsed.data.event === "baseline" && entry.greetingCoversBaseline) {
+    entry.greetingCoversBaseline = false;
+    res.json({ ok: true, spoken: "greeting" });
+    return;
+  }
+  entry.greetingCoversBaseline = false;
+
+  const thinkOptions = {
+    on_listening_action: ThinkOnListeningActionInject,
+    on_thinking_action: ThinkOnThinkingActionInterrupt,
+    on_speaking_action: ThinkOnSpeakingActionInterrupt,
+  };
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await entry.session.think(eventInstruction(parsed.data), thinkOptions);
+      res.json({ ok: true });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  // Two failures in a row: treat the agent as gone (idle timeout, crash, expiry)
+  // and tell the terminal with 410 so it opens a fresh session next time.
+  const message = lastError instanceof Error ? lastError.message : "could not deliver event to agent";
+  console.warn(`[SESSION] think() failed for ${parsed.data.agentId}: ${message}`);
+  await endSession(parsed.data.agentId, "agent unreachable");
+  res.status(410).json({ error: message });
 });
 
 server.post("/api/device/session-stop", requireDevice, async (req, res) => {
@@ -559,18 +673,9 @@ server.post("/api/device/session-stop", requireDevice, async (req, res) => {
     res.status(404).json({ error: "session not found for this device" });
     return;
   }
-  try {
-    await agora.stopAgent(parsed.data.agentId);
-    // Clear auto-stop timer and record quota usage
-    if (owner.autoStopTimer) clearTimeout(owner.autoStopTimer);
-    quotaRecordStop(parsed.data.agentId);
-    sessions.delete(parsed.data.agentId);
-    const q = quotaSnapshot();
-    res.json({ stopped: true, quota: q });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "could not stop Agora session";
-    res.status(502).json({ error: message });
-  }
+  // Always release local state, even if Agora already ended the agent itself.
+  await endSession(parsed.data.agentId, "stopped by device");
+  res.json({ stopped: true, quota: quotaSnapshot() });
 });
 
 // ═══════════════════════════════════════════════════════════════════

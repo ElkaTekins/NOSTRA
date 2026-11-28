@@ -515,11 +515,14 @@ void handleHttp() {
     }
     if (!strcmp(HTTP_SECRET, "CHANGE_ME") || supplied != HTTP_SECRET) {
       sendResponse(client, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}");
-    } else if (phase != IDLE) {
-      sendResponse(client, 409, "Conflict", "{\"ok\":false,\"error\":\"busy\",\"phase\":\"" + String(phaseName()) + "\"}");
     } else {
+      // The terminal is the session owner: a new /start (e.g. Stop then Start
+      // mid-cycle) restarts the cycle instead of failing with 409 busy.
+      const bool restarted = phase != IDLE;
       resetSession();
-      sendResponse(client, 200, "OK", "{\"ok\":true,\"message\":\"virtual session started\",\"is_dummy\":true}");
+      sendResponse(client, 200, "OK", restarted
+        ? "{\"ok\":true,\"message\":\"virtual session restarted\",\"is_dummy\":true}"
+        : "{\"ok\":true,\"message\":\"virtual session started\",\"is_dummy\":true}");
     }
   } else {
     sendResponse(client, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
@@ -528,24 +531,51 @@ void handleHttp() {
   client.stop();
 }
 
+const unsigned long WIFI_RETRY_MS = 10000;
+unsigned long lastWifiAttempt = 0;
+bool serverStarted = false;
+
+// Non-blocking Wi-Fi supervision: retries every 10 s if the link drops (or
+// never came up at boot) and (re)starts the HTTP server once connected.
+void maintainWifi() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!serverStarted) {
+      httpServer.begin();
+      serverStarted = true;
+      Serial.print("HTTP server: http://"); Serial.println(WiFi.localIP());
+      Serial.println("GET /health, GET /status, POST /start (X-Secret header)");
+    }
+    return;
+  }
+  if (serverStarted) {
+    Serial.println("Wi-Fi lost; reconnecting...");
+    serverStarted = false;
+  }
+  if (lastWifiAttempt == 0 || millis() - lastWifiAttempt >= WIFI_RETRY_MS) {
+    lastWifiAttempt = millis();
+    WiFi.disconnect();
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   randomSeed(analogRead(A1));
   Serial.println("NOSTRA virtual breath e-nose PoC (synthetic data only)");
   if (strcmp(WIFI_SSID, "CHANGE_ME") == 0 || strcmp(WIFI_PASS, "CHANGE_ME") == 0) {
     Serial.println("Set local Wi-Fi values in this sketch before connecting.");
-    return;
+    while (true) delay(1000);
   }
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+  lastWifiAttempt = millis();
   for (uint8_t i = 0; i < 20 && WiFi.status() != WL_CONNECTED; ++i) delay(500);
-  if (WiFi.status() != WL_CONNECTED) { Serial.println("Wi-Fi connection failed"); return; }
-  httpServer.begin();
-  Serial.print("HTTP server: http://"); Serial.println(WiFi.localIP());
-  Serial.println("GET /health, GET /status, POST /start (X-Secret header)");
+  if (WiFi.status() != WL_CONNECTED) Serial.println("Wi-Fi not connected yet; will keep retrying");
+  maintainWifi();
 }
 
 void loop() {
-  if (WiFi.status() == WL_CONNECTED) handleHttp();
+  maintainWifi();
+  if (serverStarted) handleHttp();
   if (phase == IDLE || millis() - lastSampleAt < SAMPLE_MS) return;
   lastSampleAt = millis();
   sampleVirtualArray();

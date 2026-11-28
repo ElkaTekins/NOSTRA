@@ -35,6 +35,7 @@ typedef struct {
     float temp_c;
     float rh;
     uint16_t samples;
+    char session_id[40];   /* node-assigned cycle id, e.g. "nostra-virtual-01-123456" */
     bool is_synthetic;
     bool valid;
 } nostra_result_t;
