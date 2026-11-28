@@ -1,7 +1,9 @@
 dependencies:
-  # Match the versions already resolved for this project (BSP pulls esp_codec_dev 2.x).
-  espressif/esp_capture: ">=1.0"
-  espressif/esp_audio_codec: ">=2.5"
-  espressif/esp_codec_dev: ">=1.6"
+  # Versions from the Mosaico MyBot demo, which runs this pipeline on the same board.
+  # esp_codec_dev stays on 1.6 (the Mosaico BSP uses the 1.x ES8311 API), so
+  # esp_capture must stay on 1.0.x (1.1+ requires esp_codec_dev 2.x).
+  espressif/esp_capture: "~1.0.2"
+  espressif/esp_audio_codec: "~2.5.0"
+  espressif/esp_codec_dev: "~1.6"
   espressif/esp-sr: ">=2.5"
-  espressif/esp_audio_effects: ">=1.3"
+  espressif/esp_audio_effects: "~1.3.0"
