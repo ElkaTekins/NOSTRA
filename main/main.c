@@ -44,14 +44,17 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_retry_count < WIFI_MAX_RETRY) {
-            s_retry_count++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected, retrying %d/%d...", s_retry_count, WIFI_MAX_RETRY);
-            esp_wifi_connect();
-        } else {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG, "Wi-Fi connection failed after %d attempts", WIFI_MAX_RETRY);
+        /* Never give up: phone hotspots can take a while to accept a client,
+         * and the link may drop during a demo. */
+        s_retry_count++;
+        if (s_retry_count <= WIFI_MAX_RETRY || s_retry_count % 10 == 0) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected, retrying (%d)...", s_retry_count);
         }
+        if (s_retry_count == WIFI_MAX_RETRY) {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+        }
+        xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Wi-Fi connected — IP: " IPSTR, IP2STR(&event->ip_info.ip));
@@ -84,8 +87,8 @@ static bool wifi_sta_init(const char *ssid, const char *password)
         },
     };
     /* Use WIFI_STORAGE_RAM: credentials come from shared NVS, not Wi-Fi NVS. */
-    memcpy(wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
-    memcpy(wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
+    strlcpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
+    strlcpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
@@ -96,12 +99,12 @@ static bool wifi_sta_init(const char *ssid, const char *password)
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                                            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
 
     if (bits & WIFI_CONNECTED_BIT) {
         return true;
     }
-    ESP_LOGW(TAG, "Wi-Fi connect timed out or failed; sensor and backend calls will fail");
+    ESP_LOGW(TAG, "Wi-Fi not connected yet; still retrying in the background");
     return false;
 }
 
@@ -175,7 +178,7 @@ void app_main(void)
     app_rtc_init(&rtc_cfg);
 
     /* ── Web control panel (http://<terminal-ip>/) ─────────── */
-    if (wifi_ok && app_web_start() != ESP_OK) {
+    if (wifi_err == ESP_OK && app_web_start() != ESP_OK) {
         ESP_LOGW(TAG, "Web control panel unavailable");
     }
 

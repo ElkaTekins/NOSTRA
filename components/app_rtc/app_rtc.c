@@ -120,6 +120,8 @@ static esp_err_t http_post_json(const char *url, const char *body,
     return ESP_OK;
 }
 
+static void do_disconnect(void);
+
 static esp_err_t do_connect(void)
 {
     if (s_connected) {
@@ -163,44 +165,48 @@ static esp_err_t do_connect(void)
     strlcpy(s_current_channel, channel_item->valuestring, sizeof(s_current_channel));
     ESP_LOGI(TAG, "Session prepared: channel=%s uid=%s", s_current_channel, uid_item->valuestring);
 
-    /* The Mosaico itself joins the channel (mic + speaker) before the agent is
-     * started, so the agent's greeting is heard from the first word. */
-    err = s_voice_ready ? app_voice_start(whip_url_item->valuestring, whip_token_item->valuestring)
-                        : ESP_ERR_INVALID_STATE;
-    cJSON_Delete(root);
-    if (err != ESP_OK || !app_voice_wait_connected(VOICE_CONNECT_TIMEOUT_MS)) {
-        ESP_LOGE(TAG, "Mosaico could not join the Agora channel; not starting the agent");
-        app_voice_stop();
-        s_current_channel[0] = '\0';
-        return ESP_FAIL;
-    }
-    ESP_LOGI(TAG, "Mosaico joined Agora channel %s", s_current_channel);
-
+    /* Start the agent first, then join over WHIP (same order as the MyBot demo):
+     * the duplex gateway closed a session that joined an empty channel. */
     snprintf(url, sizeof(url), "%s/api/device/session-start", s_config.backend_url);
     char start_body[256];
     snprintf(start_body, sizeof(start_body), "{\"deviceId\":\"%s\",\"channel\":\"%s\"}",
              s_config.device_id, s_current_channel);
+    static char start_resp[512];
     status = 0;
-    err = http_post_json(url, start_body, s_config.device_key, resp_buf, sizeof(resp_buf), &status);
+    err = http_post_json(url, start_body, s_config.device_key, start_resp, sizeof(start_resp), &status);
     if (err != ESP_OK || (status != 200 && status != 201)) {
-        ESP_LOGE(TAG, "session-start returned HTTP %d: %.256s", status, resp_buf);
-        app_voice_stop();
+        ESP_LOGE(TAG, "session-start returned HTTP %d: %.256s", status, start_resp);
+        cJSON_Delete(root);
+        s_current_channel[0] = '\0';
         return err != ESP_OK ? err : ESP_FAIL;
     }
-
-    cJSON *agent_root = cJSON_Parse(resp_buf);
+    cJSON *agent_root = cJSON_Parse(start_resp);
     cJSON *agent_id = agent_root ? cJSON_GetObjectItem(agent_root, "agentId") : NULL;
     if (!cJSON_IsString(agent_id)) {
         ESP_LOGE(TAG, "session-start response missing agentId");
         cJSON_Delete(agent_root);
-        app_voice_stop();
+        cJSON_Delete(root);
+        s_current_channel[0] = '\0';
         return ESP_FAIL;
     }
     strlcpy(s_current_agent_id, agent_id->valuestring, sizeof(s_current_agent_id));
     cJSON_Delete(agent_root);
+    ESP_LOGI(TAG, "Agora agent started, agentId=%s; joining channel", s_current_agent_id);
+
+    /* app_voice_start copies the URL and token, so the JSON can be freed after. */
+    err = s_voice_ready ? app_voice_start(whip_url_item->valuestring, whip_token_item->valuestring)
+                        : ESP_ERR_INVALID_STATE;
+    cJSON_Delete(root);
+    if (err != ESP_OK || !app_voice_wait_connected(VOICE_CONNECT_TIMEOUT_MS)) {
+        ESP_LOGE(TAG, "Mosaico could not join the Agora channel; stopping the agent");
+        app_voice_stop();
+        s_connected = true; /* let do_disconnect send session-stop */
+        do_disconnect();
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "Mosaico joined Agora channel %s", s_current_channel);
 
     s_connected = true;
-    ESP_LOGI(TAG, "Agora agent started, agentId=%s", s_current_agent_id);
     return ESP_OK;
 }
 

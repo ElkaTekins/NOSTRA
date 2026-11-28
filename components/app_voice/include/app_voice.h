@@ -9,7 +9,9 @@
 extern "C" {
 #endif
 
-#define APP_VOICE_DEFAULT_VOLUME 75U
+#define APP_VOICE_DEFAULT_VOLUME 100U
+/* Extra digital gain on the agent's voice (x2, clipped): TTS arrives quiet. */
+#define APP_VOICE_OUTPUT_GAIN    2
 
 /** Init ES8311 speaker/mic, AEC and Opus codecs. Call once after Wi-Fi is up. */
 esp_err_t app_voice_init(void);

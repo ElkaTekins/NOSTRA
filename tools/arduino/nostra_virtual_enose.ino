@@ -288,8 +288,8 @@ static inline uint8_t nostra_rf_predict(const float* features, float* vote_fract
 // =====================================================
 
 // Configure locally before upload. Do not commit real credentials/secrets.
-const char* WIFI_SSID = "itswifi";
-const char* WIFI_PASS = "teensy41";
+const char* WIFI_SSID = "mosaico";
+const char* WIFI_PASS = "mosaico12";
 const char* HTTP_SECRET = "nostra-sensor-secret-demo";
 const char* DEVICE_ID = "nostra-virtual-01";
 

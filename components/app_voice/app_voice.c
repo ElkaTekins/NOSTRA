@@ -101,8 +101,17 @@ static int gate_write(audio_render_handle_t handle, av_render_audio_frame_t *fra
         }
         gate->applied_volume = requested;
     }
-    /* ES8311 loops the DAC output back into the capture's right slot; that is
-     * the AEC reference, so no separate playback copy is kept here. */
+    /* Boost the agent's voice (16-bit PCM) with saturation. The ES8311 loops
+     * the DAC output back into the capture's right slot, so AEC still sees the
+     * boosted signal as its reference. */
+    if (APP_VOICE_OUTPUT_GAIN > 1 && frame->data && frame->size >= 2) {
+        int16_t *pcm = (int16_t *)frame->data;
+        const size_t n = frame->size / sizeof(int16_t);
+        for (size_t i = 0; i < n; ++i) {
+            int32_t v = (int32_t)pcm[i] * APP_VOICE_OUTPUT_GAIN;
+            pcm[i] = v > 32767 ? 32767 : (v < -32768 ? -32768 : (int16_t)v);
+        }
+    }
     return audio_render_write(gate->inner, frame);
 }
 
