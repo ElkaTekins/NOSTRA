@@ -4,6 +4,7 @@
 #include "app_hello.h"
 #include "app_rtc.h"
 #include "app_sensor.h"
+#include "app_web.h"
 #include "esp_event.h"
 #include "esp_iris.h"
 #include "esp_log.h"
@@ -83,8 +84,8 @@ static bool wifi_sta_init(const char *ssid, const char *password)
         },
     };
     /* Use WIFI_STORAGE_RAM: credentials come from shared NVS, not Wi-Fi NVS. */
-    strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
+    memcpy(wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
+    memcpy(wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
@@ -104,6 +105,36 @@ static bool wifi_sta_init(const char *ssid, const char *password)
     return false;
 }
 
+/* Touch UI on the CO5300. Returns false if the display cannot start; the
+ * sensor, voice and web panel still run in that case. */
+static bool start_display(void)
+{
+    /* ── Display & UI ───────────────────────────────────────── */
+    esp_gsp_config_t config;
+    const esp_err_t err = ui_bundle_open(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GSP UI unavailable (0x%x); Recovery RPC remains active", err);
+        return false;
+    }
+    esp_gsp_esp_lcd_config_t display;
+    const esp_err_t display_err = app_display_init(&display);
+    if (display_err != ESP_OK) {
+        ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
+        return false;
+    }
+    ESP_ERROR_CHECK(iris_screen_mirror_init());
+    const esp_err_t start_err = esp_gsp_esp_lcd_start(&config, &display, &application.ui);
+    if (start_err != ESP_OK) {
+        /* Do not abort: a crash here boot-loops the device. */
+        ESP_LOGE(TAG, "GSP display start failed (0x%x); Recovery RPC remains active", start_err);
+        return false;
+    }
+    ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
+    ESP_ERROR_CHECK(app_nostra_create(application.ui, &application.controller));
+    return true;
+
+}
+
 void app_main(void)
 {
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
@@ -117,35 +148,15 @@ void app_main(void)
     if (wifi_err == ESP_OK) {
         ESP_LOGI(TAG, "Wi-Fi configuration available for SSID: %s", wifi.ssid);
         wifi_ok = wifi_sta_init(wifi.ssid, wifi.password);
-    } else if (wifi_err == ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGI(TAG, "Wi-Fi unconfigured; set it up in Vibe Mode");
     } else {
-        ESP_LOGW(TAG, "Wi-Fi configuration unavailable (%s)", esp_err_to_name(wifi_err));
+        /* Fallback: Hubungkan langsung ke Wi-Fi lab / itswifi */
+        ESP_LOGI(TAG, "NVS Wi-Fi empty, connecting to default SSID: itswifi ...");
+        wifi_ok = wifi_sta_init("itswifi", "teensy41");
     }
     mbedtls_platform_zeroize(&wifi, sizeof(wifi));
 
-    /* ── Display & UI ───────────────────────────────────────── */
-    esp_gsp_config_t config;
-    const esp_err_t err = ui_bundle_open(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "GSP UI unavailable (0x%x); Recovery RPC remains active", err);
-        return;
-    }
-    esp_gsp_esp_lcd_config_t display;
-    const esp_err_t display_err = app_display_init(&display);
-    if (display_err != ESP_OK) {
-        ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
-        return;
-    }
-    ESP_ERROR_CHECK(iris_screen_mirror_init());
-    const esp_err_t start_err = esp_gsp_esp_lcd_start(&config, &display, &application.ui);
-    if (start_err != ESP_OK) {
-        /* Do not abort: a crash here boot-loops the device. */
-        ESP_LOGE(TAG, "GSP display start failed (0x%x); Recovery RPC remains active", start_err);
-        return;
-    }
-    ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
-    ESP_ERROR_CHECK(app_nostra_create(application.ui, &application.controller));
+    /* ── Display & UI (touch screen) ─────────────────────────── */
+    const bool display_ok = start_display();
 
     /* ── Sensor client ──────────────────────────────────────── */
     app_sensor_config_t sensor_cfg = {
@@ -163,9 +174,16 @@ void app_main(void)
     };
     app_rtc_init(&rtc_cfg);
 
-    /* ── Propagate connectivity status to UI ─────────────────── */
-    app_nostra_set_status(application.controller, wifi_ok, false);
+    /* ── Web control panel (http://<terminal-ip>/) ─────────── */
+    if (wifi_ok && app_web_start() != ESP_OK) {
+        ESP_LOGW(TAG, "Web control panel unavailable");
+    }
 
-    ESP_LOGI(TAG, "NOSTRA breath screening terminal initialized successfully (wifi=%s)",
-             wifi_ok ? "connected" : "offline");
+    /* ── Propagate connectivity status to UI ─────────────────── */
+    if (display_ok) {
+        app_nostra_set_status(application.controller, wifi_ok, false);
+    }
+
+    ESP_LOGI(TAG, "NOSTRA terminal ready (wifi=%s display=%s); web panel on http://<terminal-ip>/",
+             wifi_ok ? "connected" : "offline", display_ok ? "ok" : "unavailable");
 }

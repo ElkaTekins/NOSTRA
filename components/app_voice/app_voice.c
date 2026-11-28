@@ -52,7 +52,8 @@ static atomic_bool s_enabled;
 static atomic_uint s_volume = APP_VOICE_DEFAULT_VOLUME;
 static volatile bool s_connected;
 static volatile bool s_failed;
-static char *s_token; /* signaling keeps a pointer to the bearer token */
+static char *s_token; /* signaling keeps pointers to the bearer token and URL, */
+static char *s_url;   /* so both must outlive the caller's JSON response    */
 
 /* ── Speaker renderer that is muted until the call is connected ─────────── */
 
@@ -310,7 +311,9 @@ esp_err_t app_voice_start(const char *whip_url, const char *bearer_token)
     app_voice_stop();
 
     s_token = strdup(bearer_token);
-    if (!s_token) {
+    s_url = strdup(whip_url);
+    if (!s_token || !s_url) {
+        app_voice_stop();
         return ESP_ERR_NO_MEM;
     }
     s_connected = false;
@@ -339,7 +342,7 @@ esp_err_t app_voice_start(const char *whip_url, const char *bearer_token)
             .extra_size = sizeof(peer_cfg),
         },
         .signaling_cfg = {
-            .signal_url = (char *)whip_url,
+            .signal_url = s_url,
             .extra_cfg = &signaling_cfg,
             .extra_size = sizeof(signaling_cfg),
         },
@@ -347,7 +350,7 @@ esp_err_t app_voice_start(const char *whip_url, const char *bearer_token)
         .signaling_impl = agora_signaling_get_impl(),
     };
 
-    ESP_LOGI(TAG, "WHIP offer -> %s", whip_url);
+    ESP_LOGI(TAG, "WHIP offer -> %s", s_url);
     int ret = esp_webrtc_open(&cfg, &s_webrtc);
     if (ret != ESP_PEER_ERR_NONE) {
         s_webrtc = NULL;
@@ -398,6 +401,8 @@ void app_voice_stop(void)
     s_connected = false;
     free(s_token);
     s_token = NULL;
+    free(s_url);
+    s_url = NULL;
 }
 
 void app_voice_set_volume(unsigned volume)
