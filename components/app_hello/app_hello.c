@@ -76,7 +76,7 @@ static void stop_timer(struct app_nostra *state)
 
 static void show_countdown(struct app_nostra *state)
 {
-    char count_str[8];
+    char count_str[12]; /* fits any unsigned */
     const unsigned seconds = (state->ticks_left + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
     snprintf(count_str, sizeof(count_str), "%u", seconds);
     remember_error(state, gsp_nostra_count_label_set_text(state->ui, count_str));
@@ -145,7 +145,7 @@ static void display_result(struct app_nostra *state)
     }
     remember_error(state, gsp_nostra_score_text_set_text(state->ui, score_buf));
 
-    char buf[16];
+    char buf[48];
     if (has) {
         snprintf(buf, sizeof(buf), "%.1f%%", state->result.rh);
     } else {

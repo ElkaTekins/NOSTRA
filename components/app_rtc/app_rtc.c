@@ -218,7 +218,7 @@ static void do_event(const rtc_cmd_t *cmd)
         return;
     }
 
-    char body[384];
+    char body[768]; /* room for a worst-case %.4f float */
     if (cmd->has_result) {
         snprintf(body, sizeof(body),
                  "{\"deviceId\":\"%s\",\"agentId\":\"%s\",\"event\":\"result\","
