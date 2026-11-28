@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: nostra-agora-backend
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 8787
+      - key: AGORA_APP_ID
+        sync: false
+      - key: AGORA_APP_CERTIFICATE
+        sync: false
+      - key: DEVICE_API_KEY
+        sync: false
+      - key: NOSTRA_SENSOR_URL
+        sync: false
+      - key: NOSTRA_SENSOR_SECRET
+        sync: false
+      - key: AGORA_AREA
+        value: US
+      - key: AGORA_LANGUAGE
+        value: en-US
+      - key: NOSTRA_STT_LANGUAGE
+        value: en
+      - key: NOSTRA_MAX_SESSION_MS
+        value: "180000"
+      - key: NOSTRA_IDLE_TIMEOUT
+        value: "30"

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "app_config.h"
+#include "app_display.h"
+#include "app_hello.h"
+#include "app_rtc.h"
+#include "app_sensor.h"
+#include "esp_event.h"
+#include "esp_iris.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "iris_ota_support.h"
+#include "iris_screen_mirror.h"
+#include "mbedtls/platform_util.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "ui_bundle.h"
+
+#include <string.h>
+
+static const char *TAG = "nostra";
+
+static struct {
+    esp_gsp_handle_t ui;
+    app_nostra_handle_t controller;
+} application;
+
+/* ═══════════════════════════════════════════════════════════════════
+ * Wi-Fi STA — connect using Vibe Mode credentials from shared NVS.
+ * Without this, neither the Arduino sensor nor the cloud backend
+ * can be reached over HTTP/HTTPS.
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static EventGroupHandle_t s_wifi_event_group;
+static const int WIFI_CONNECTED_BIT = BIT0;
+static const int WIFI_FAIL_BIT      = BIT1;
+static int s_retry_count = 0;
+#define WIFI_MAX_RETRY 10
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_retry_count < WIFI_MAX_RETRY) {
+            s_retry_count++;
+            ESP_LOGW(TAG, "Wi-Fi disconnected, retrying %d/%d...", s_retry_count, WIFI_MAX_RETRY);
+            esp_wifi_connect();
+        } else {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+            ESP_LOGE(TAG, "Wi-Fi connection failed after %d attempts", WIFI_MAX_RETRY);
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "Wi-Fi connected — IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        s_retry_count = 0;
+        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    }
+}
+
+static bool wifi_sta_init(const char *ssid, const char *password)
+{
+    s_wifi_event_group = xEventGroupCreate();
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    esp_event_handler_instance_t instance_any_id;
+    esp_event_handler_instance_t instance_got_ip;
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                    &wifi_event_handler, NULL, &instance_any_id));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                    &wifi_event_handler, NULL, &instance_got_ip));
+
+    wifi_config_t wifi_config = {
+        .sta = {
+            .threshold.authmode = strlen(password) > 0 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN,
+        },
+    };
+    /* Use WIFI_STORAGE_RAM: credentials come from shared NVS, not Wi-Fi NVS. */
+    strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    ESP_LOGI(TAG, "Connecting to Wi-Fi SSID: %s ...", ssid);
+
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                           WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(15000));
+
+    if (bits & WIFI_CONNECTED_BIT) {
+        return true;
+    }
+    ESP_LOGW(TAG, "Wi-Fi connect timed out or failed; sensor and backend calls will fail");
+    return false;
+}
+
+void app_main(void)
+{
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_iris_boot_probe());
+    ESP_ERROR_CHECK(nvs_flash_init());
+    iris_ota_support_start();
+
+    /* ── Wi-Fi connection ───────────────────────────────────── */
+    bool wifi_ok = false;
+    app_config_wifi_t wifi;
+    const esp_err_t wifi_err = app_config_load_wifi(&wifi);
+    if (wifi_err == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi configuration available for SSID: %s", wifi.ssid);
+        wifi_ok = wifi_sta_init(wifi.ssid, wifi.password);
+    } else if (wifi_err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI(TAG, "Wi-Fi unconfigured; set it up in Vibe Mode");
+    } else {
+        ESP_LOGW(TAG, "Wi-Fi configuration unavailable (%s)", esp_err_to_name(wifi_err));
+    }
+    mbedtls_platform_zeroize(&wifi, sizeof(wifi));
+
+    /* ── Display & UI ───────────────────────────────────────── */
+    esp_gsp_config_t config;
+    const esp_err_t err = ui_bundle_open(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GSP UI unavailable (0x%x); Recovery RPC remains active", err);
+        return;
+    }
+    esp_gsp_esp_lcd_config_t display;
+    const esp_err_t display_err = app_display_init(&display);
+    if (display_err != ESP_OK) {
+        ESP_LOGE(TAG, "Display unavailable (0x%x); Recovery RPC remains active", display_err);
+        return;
+    }
+    ESP_ERROR_CHECK(iris_screen_mirror_init());
+    ESP_ERROR_CHECK(esp_gsp_esp_lcd_start(&config, &display, &application.ui));
+    ESP_ERROR_CHECK(iris_screen_mirror_attach(application.ui));
+    ESP_ERROR_CHECK(app_nostra_create(application.ui, &application.controller));
+
+    /* ── Sensor client ──────────────────────────────────────── */
+    app_sensor_config_t sensor_cfg = {
+        .base_url = "http://192.168.4.1",
+        .secret = "nostra-sensor-secret-demo",
+        .timeout_ms = 3000,
+    };
+    app_sensor_init(&sensor_cfg);
+
+    /* ── Agora RTC agent client ─────────────────────────────── */
+    // When deployed, replace with your cloud endpoint, e.g. "https://nostra-backend.onrender.com"
+    app_rtc_config_t rtc_cfg = {
+        .backend_url = "https://nostra-backend.onrender.com",
+        .device_id = "nostra-mosaico-terminal",
+        .device_key = "device-key-local-demo",
+    };
+    app_rtc_init(&rtc_cfg);
+
+    /* ── Propagate connectivity status to UI ─────────────────── */
+    app_nostra_set_status(application.controller, wifi_ok, false);
+
+    ESP_LOGI(TAG, "NOSTRA breath screening terminal initialized successfully (wifi=%s)",
+             wifi_ok ? "connected" : "offline");
+}
