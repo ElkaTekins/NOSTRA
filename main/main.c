@@ -151,9 +151,8 @@ void app_main(void)
     app_sensor_init(&sensor_cfg);
 
     /* ── Agora RTC agent client ─────────────────────────────── */
-    // When deployed, replace with your cloud endpoint, e.g. "https://nostra-backend.onrender.com"
     app_rtc_config_t rtc_cfg = {
-        .backend_url = "https://nostra-backend.onrender.com",
+        .backend_url = "https://nostra-backend-4xj1.onrender.com",
         .device_id = "nostra-mosaico-terminal",
         .device_key = "device-key-local-demo",
     };
