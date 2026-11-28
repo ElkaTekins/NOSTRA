@@ -24,6 +24,7 @@ static const char *TAG = "app_hello";
 #define BREATH_SECONDS       8    /* must match BREATH_MS */
 #define RECOVERY_SECONDS     13   /* Arduino RECOVERY_MS is 12 s; +1 s margin */
 #define RESULT_WAIT_TICKS    (8 * TICKS_PER_SECOND) /* give up on the node after 8 s */
+#define VOICE_WAIT_TICKS     (25 * TICKS_PER_SECOND) /* wait for the agent before the cycle */
 
 struct app_nostra {
     esp_gsp_handle_t ui;
@@ -31,6 +32,7 @@ struct app_nostra {
     void *timer;
     uint32_t ticks_left;       /* remaining ticks in the current phase */
     bool awaiting_result;      /* recovery finished, waiting for app_sensor */
+    bool awaiting_voice;       /* Start pressed, waiting for the Agora voice session */
     nostra_result_t result;
     bool wifi_ok;
     bool sensor_ok;
@@ -205,6 +207,24 @@ static void timer_tick(esp_gsp_handle_t ui, void *ctx)
         return; /* idle/complete, or a late callback from a deleted timer */
     }
 
+    if (state->awaiting_voice) {
+        /* Hold the cycle until the agent can speak, so it guides from baseline. */
+        if (app_rtc_is_connected() || state->ticks_left <= 1) {
+            if (!app_rtc_is_connected()) {
+                ESP_LOGW(TAG, "Voice not ready; running the screening without guidance");
+            }
+            state->awaiting_voice = false;
+            state->sensor_ok = app_sensor_start_cycle_async() == ESP_OK;
+            if (!state->sensor_ok) {
+                ESP_LOGW(TAG, "Sensor start not queued; this cycle will show NO RESULT");
+            }
+            start_measure_phase(state, NOSTRA_PHASE_BASELINE);
+        } else {
+            state->ticks_left--;
+        }
+        return;
+    }
+
     if (state->awaiting_result) {
         nostra_result_t fresh;
         const app_sensor_fetch_t fetch = app_sensor_take_result(&fresh);
@@ -247,20 +267,23 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
     if (gsp_nostra_event_is_start_screening(event) || gsp_nostra_event_is_repeat_screening(event)) {
         stop_timer(state);
         state->awaiting_result = false;
+        state->awaiting_voice = false;
 
         /* Voice session first, so the baseline event is queued behind it.
          * A repeat screening reuses a session that is still open. */
         if (app_rtc_connect() != ESP_OK) {
             ESP_LOGW(TAG, "Voice session not queued (guidance unavailable)");
         }
-        /* POST /start runs on the sensor task; the countdown starts right away. */
-        state->sensor_ok = app_sensor_start_cycle_async() == ESP_OK;
-        if (!state->sensor_ok) {
-            ESP_LOGW(TAG, "Sensor start not queued; this cycle will show NO RESULT");
-        }
-
+        /* The Arduino cycle and countdown start once the voice session is up
+         * (see timer_tick), so the agent's baseline guidance is not lost. */
         show_page(state, 1);
-        start_measure_phase(state, NOSTRA_PHASE_BASELINE);
+        state->phase = NOSTRA_PHASE_BASELINE;
+        state->awaiting_voice = true;
+        state->ticks_left = VOICE_WAIT_TICKS;
+        remember_error(state, gsp_nostra_phase_label_set_text(state->ui, "CONNECTING"));
+        remember_error(state, gsp_nostra_phase_prompt_set_text(state->ui, "Connecting to NOSTRA..."));
+        remember_error(state, gsp_nostra_phase_subprompt_set_text(state->ui, "The voice assistant will guide you in a moment."));
+        remember_error(state, gsp_nostra_count_label_set_text(state->ui, "..."));
 
         state->timer = esp_gsp_timer_create(ui, TICK_MS, timer_tick, state);
         if (!state->timer) {
@@ -273,6 +296,7 @@ static void on_gsp_event(esp_gsp_handle_t ui, const esp_gsp_event_t *event, void
     if (gsp_nostra_event_is_stop_session(event)) {
         stop_timer(state);
         state->awaiting_result = false;
+        state->awaiting_voice = false;
         app_rtc_disconnect();
         state->phase = NOSTRA_PHASE_IDLE;
         show_page(state, 0);

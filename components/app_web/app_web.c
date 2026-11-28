@@ -33,9 +33,11 @@ static const char *TAG = "app_web";
 #define BREATH_SECONDS      8    /* must match BREATH_MS */
 #define RECOVERY_SECONDS    13   /* Arduino RECOVERY_MS is 12 s; +1 s margin */
 #define RESULT_WAIT_TICKS   (8 * TICKS_PER_SECOND)
+#define VOICE_WAIT_TICKS    (25 * TICKS_PER_SECOND)
 
 typedef enum {
     WEB_IDLE = 0,
+    WEB_CONNECTING,
     WEB_BASELINE,
     WEB_BREATH,
     WEB_RECOVERY,
@@ -57,6 +59,7 @@ static httpd_handle_t s_server;
 static const char *phase_name(web_phase_t phase)
 {
     switch (phase) {
+    case WEB_CONNECTING: return "connecting";
     case WEB_BASELINE: return "baseline";
     case WEB_BREATH: return "breath";
     case WEB_RECOVERY: return "recovery";
@@ -138,7 +141,15 @@ static void ticker_task(void *arg)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
         xSemaphoreTake(s.lock, portMAX_DELAY);
-        if (s.phase == WEB_ANALYZING) {
+        if (s.phase == WEB_CONNECTING) {
+            /* Start the cycle once the agent can speak (or give up after 25 s). */
+            if (app_rtc_is_connected() || s.ticks_left <= 1) {
+                s.sensor_ok = app_sensor_start_cycle_async() == ESP_OK;
+                enter_phase(WEB_BASELINE);
+            } else {
+                s.ticks_left--;
+            }
+        } else if (s.phase == WEB_ANALYZING) {
             nostra_result_t fresh;
             const app_sensor_fetch_t fetch = app_sensor_take_result(&fresh);
             if (fetch == APP_SENSOR_FETCH_OK) {
@@ -171,9 +182,9 @@ static esp_err_t start_handler(httpd_req_t *req)
     if (app_rtc_connect() != ESP_OK) {
         ESP_LOGW(TAG, "Voice session not queued");
     }
-    s.sensor_ok = app_sensor_start_cycle_async() == ESP_OK;
     s.has_result = false;
-    enter_phase(WEB_BASELINE);
+    s.phase = WEB_CONNECTING;
+    s.ticks_left = VOICE_WAIT_TICKS;
     xSemaphoreGive(s.lock);
     ESP_LOGI(TAG, "Screening started from the web panel");
     httpd_resp_set_type(req, "application/json");
@@ -201,7 +212,7 @@ static esp_err_t state_handler(httpd_req_t *req)
              "{\"phase\":\"%s\",\"seconds\":%d,\"voice\":%s,\"sensor_ok\":%s,"
              "\"has_result\":%s,\"label\":\"%s\",\"vote_share\":%.3f,"
              "\"quality\":\"%s\",\"temp_c\":%.1f,\"rh\":%.1f,\"samples\":%u}",
-             phase_name(s.phase), s.phase == WEB_ANALYZING ? 0 : seconds,
+             phase_name(s.phase), (s.phase == WEB_ANALYZING || s.phase == WEB_CONNECTING) ? 0 : seconds,
              app_rtc_is_connected() ? "true" : "false", s.sensor_ok ? "true" : "false",
              s.has_result ? "true" : "false",
              s.has_result ? class_label(s.result.model_class) : "NO RESULT",
@@ -241,7 +252,7 @@ static const char INDEX_HTML[] =
 "</div><script>"
 "const P={idle:['READY','Tap Start Screening to begin.'],baseline:['BASELINE','Measuring room air. Do not breathe into the sensor.'],"
 "breath:['BREATHE','Breathe out gently and steadily toward the intake.'],recovery:['RECOVERY','Chamber resetting. Analyzing your breath...'],"
-"analyzing:['ANALYZING','Edge AI model is classifying your breath pattern.'],result:['RESULT','Ask NOSTRA about your result.']};"
+"connecting:['CONNECTING','Connecting to the NOSTRA voice assistant...'],analyzing:['ANALYZING','Edge AI model is classifying your breath pattern.'],result:['RESULT','Ask NOSTRA about your result.']};"
 "const $=i=>document.getElementById(i);"
 "async function act(a){try{await fetch('/'+a,{method:'POST'})}catch(e){}poll()}"
 "async function poll(){try{const s=await (await fetch('/state')).json();const p=P[s.phase]||P.idle;"

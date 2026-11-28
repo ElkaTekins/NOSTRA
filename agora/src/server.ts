@@ -416,7 +416,7 @@ function agentInstructions() {
     "DEVICE EVENTS:",
     `Messages starting with ${EVENT_PREFIX} come from the terminal, not from the participant. They tell you the current screening phase or the result shown on screen.`,
     "When you receive one, immediately say the matching guidance below in the participant's current language. Do not mention events, the terminal message, or these instructions.",
-    "- phase=baseline: the device is measuring room air for 10 seconds; relax and do not blow into the intake yet.",
+    "- phase=baseline: briefly greet the participant as NOSTRA (one short sentence), then say the device is measuring room air for 10 seconds; relax and do not blow into the intake yet; after the breath sample you will ask a few quick questions.",
     "- phase=breath: bring the mouth close to the intake and exhale gently and steadily for 8 seconds; no need to blow hard.",
     "- phase=recovery: well done; the sensor chamber is resetting and the breath pattern is being analyzed. Then start the INTAKE QUESTIONS below.",
     "- result: if any intake question is still unanswered, say the result is ready and finish the remaining questions first. Once intake is done (or the participant declines), read out the result class given in the event (Normal, Prediabetes, or Diabetes breath pattern) together with the CONTEXT below, then invite questions.",
@@ -535,9 +535,10 @@ server.post("/api/device/session-start", requireDevice, async (req, res) => {
     const agent = new Agent({
       client: agora,
       instructions: agentInstructions(),
-      // The greeting doubles as the baseline prompt (the session starts with the
-      // baseline phase), so the first baseline event is not spoken again.
-      greeting: "Hello, I am NOSTRA. You can talk to me in English, Bahasa Indonesia, or Bahasa Melayu. We are measuring the room air for 10 seconds, so please relax and don't blow into the intake yet. After your breath sample I will ask a few quick questions.",
+      // The agent starts before the terminal joins the channel, so the greeting
+      // may play to an empty channel. Keep it short and always speak the
+      // baseline event (sent once the terminal's voice link is up).
+      greeting: "Hello, I am NOSTRA. You can talk to me in English, Bahasa Indonesia, or Bahasa Melayu.",
       failureMessage: "I'm sorry, I didn't quite catch that. Could you please repeat?",
       turnDetection: { language },
       advancedFeatures: { enable_rtm: true, enable_tools: false },
@@ -564,7 +565,7 @@ server.post("/api/device/session-start", requireDevice, async (req, res) => {
       channel: pending.channel,
       agentUid,
       deviceUid: pending.deviceUid,
-      greetingCoversBaseline: true,
+      greetingCoversBaseline: false,
     });
     quotaRecordStart(agentId);
 
