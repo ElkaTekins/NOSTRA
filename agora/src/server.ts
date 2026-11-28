@@ -602,8 +602,13 @@ server.post("/api/device/session-prepare", requireDevice, async (req, res) => {
     // The device joins with a string account (WHIP "stringuid"), so the agent
     // is started with enableStringUid and the same value in remoteUids.
     const { whipUrl, whipToken } = createWhipCredential(channel, String(deviceUid), expiresAt);
+    // RTC token for the same string account, for a browser client (Agora Web SDK)
+    // that joins in place of the terminal (laptop fallback demo).
+    const rtcToken = RtcTokenBuilder.buildTokenWithUserAccount(
+      appId, appCertificate, channel, String(deviceUid), RtcRole.PUBLISHER, expiresAt, expiresAt,
+    );
     pendingSessions.set(parsed.data.deviceId, { channel, deviceUid, createdAt: Date.now() });
-    res.status(201).json({ appId, channel, uid: String(deviceUid), whipUrl, whipToken, expiresAt });
+    res.status(201).json({ appId, channel, uid: String(deviceUid), whipUrl, whipToken, rtcToken, expiresAt });
   } catch (error) {
     const message = error instanceof Error ? error.message : "could not prepare device session";
     res.status(500).json({ error: message });

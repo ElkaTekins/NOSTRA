@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NOSTRA Terminal (laptop)</title>
+<script src="https://download.agora.io/sdk/release/AgoraRTC_N.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #0b1220; color: #e6edf6;
+         display: flex; min-height: 100vh; align-items: center; justify-content: center; }
+  .card { width: min(480px, 94vw); background: #111a2e; border: 1px solid #22304d; border-radius: 20px;
+          padding: 28px; text-align: center; }
+  h1 { margin: 0 0 4px; font-size: 24px; letter-spacing: .1em; }
+  .sub { color: #8ea0bf; font-size: 13px; margin-bottom: 18px; }
+  .pills { margin-bottom: 18px; }
+  .pill { display: inline-block; font-size: 12px; padding: 3px 10px; border-radius: 99px;
+          background: #1e293b; color: #8ea0bf; margin: 2px; }
+  .on { background: #14532d; color: #bbf7d0; } .bad { background: #4c1d1d; color: #fecaca; }
+  #phase { font-size: 30px; font-weight: 700; letter-spacing: .06em; }
+  #prompt { color: #b8c6dd; margin: 8px 0 2px; min-height: 22px; }
+  #count { font-size: 84px; font-weight: 800; margin: 6px 0; font-variant-numeric: tabular-nums; min-height: 100px; }
+  #label { font-size: 36px; font-weight: 800; margin: 6px 0; }
+  .stats { display: none; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px 0; }
+  .stat { background: #0b1220; border-radius: 10px; padding: 8px; font-size: 12px; color: #8ea0bf; }
+  .stat b { display: block; color: #e6edf6; font-size: 16px; }
+  button { font: inherit; font-weight: 700; border: 0; border-radius: 12px; padding: 14px 18px; margin: 6px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #start { background: #22c55e; color: #06210f; min-width: 210px; } #stop { background: #334155; color: #e6edf6; }
+  #log { text-align: left; font: 11px ui-monospace, monospace; color: #6b7c99; max-height: 110px; overflow: auto;
+         margin-top: 14px; white-space: pre-wrap; }
+  .note { font-size: 11px; color: #6b7c99; margin-top: 12px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>NOSTRA</h1>
+  <div class="sub">Edge-AI breath screening · Agora voice agent · laptop terminal</div>
+  <div class="pills">
+    <span id="pBackend" class="pill">backend</span>
+    <span id="pSensor" class="pill">sensor</span>
+    <span id="pVoice" class="pill">voice: off</span>
+  </div>
+  <div id="phase">READY</div>
+  <div id="prompt">Tap Start Screening to begin.</div>
+  <div id="count"></div>
+  <div id="label"></div>
+  <div id="stats" class="stats">
+    <div class="stat">RF votes<b id="vs">-</b></div>
+    <div class="stat">Temp<b id="tc">-</b></div>
+    <div class="stat">RH<b id="rh">-</b></div>
+  </div>
+  <div>
+    <button id="start">Start Screening</button>
+    <button id="stop">Stop</button>
+  </div>
+  <div class="note">Screening indication only, not a medical diagnosis. Model trained on synthetic data.</div>
+  <div id="log"></div>
+</div>
+<script>
+const BASELINE_S = 10, BREATH_S = 8, RECOVERY_S = 13, RESULT_WAIT_MS = 8000;
+const PROMPTS = {
+  baseline: ["BASELINE", "Measuring room air. Do not breathe into the sensor."],
+  breath: ["BREATHE", "Breathe out gently and steadily toward the intake."],
+  recovery: ["RECOVERY", "Chamber resetting. Analyzing your breath..."],
+};
+const CLASS_LABEL = { Normal_Simulated: "NORMAL", Prediabetes_Simulated: "PREDIABETES", Diabetes_Simulated: "DIABETES" };
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let client = null, micTrack = null, agentId = null, channel = null, runId = 0;
+
+function log(msg) { const el = $("log"); el.textContent += new Date().toLocaleTimeString() + "  " + msg + "\n"; el.scrollTop = el.scrollHeight; }
+function pill(id, text, cls) { $(id).textContent = text; $(id).className = "pill" + (cls ? " " + cls : ""); }
+function show(phase, prompt, count = "", label = "") { $("phase").textContent = phase; $("prompt").textContent = prompt; $("count").textContent = count; $("label").textContent = label; }
+
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(data.error || `HTTP ${r.status}`); e.status = r.status; throw e; }
+  return data;
+}
+
+async function checkHealth() {
+  try { await api("/api/backend/health"); pill("pBackend", "backend: ok", "on"); } catch { pill("pBackend", "backend: down", "bad"); }
+  try { await api("/api/sensor/health"); pill("pSensor", "sensor: ok", "on"); } catch { pill("pSensor", "sensor: unreachable", "bad"); }
+}
+
+async function ensureVoice() {
+  if (agentId && client) return true;
+  try {
+    show("CONNECTING", "Starting the NOSTRA voice agent...");
+    const prep = await api("/api/session/prepare", {});
+    channel = prep.channel;
+    if (!prep.rtcToken) throw new Error("backend did not return rtcToken (redeploy Render)");
+    client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+    client.on("user-published", async (user, mediaType) => {
+      await client.subscribe(user, mediaType);
+      if (mediaType === "audio") { user.audioTrack.play(); log("agent audio playing"); }
+    });
+    client.on("user-left", () => log("agent left the channel"));
+    await client.join(prep.appId, prep.channel, prep.rtcToken, prep.uid);
+    micTrack = await AgoraRTC.createMicrophoneAudioTrack({ AEC: true, ANS: true, AGC: true });
+    await client.publish([micTrack]);
+    log(`joined ${prep.channel} as ${prep.uid}`);
+    const started = await api("/api/session/start", { channel: prep.channel });
+    agentId = started.agentId;
+    pill("pVoice", "voice: live", "on");
+    log(`agent started ${agentId}`);
+    return true;
+  } catch (e) {
+    log("voice unavailable: " + e.message);
+    pill("pVoice", "voice: failed", "bad");
+    await leaveVoice(false);
+    return false;
+  }
+}
+
+async function leaveVoice(stopAgent = true) {
+  if (stopAgent && agentId) { try { await api("/api/session/stop", { agentId }); } catch {} }
+  agentId = null;
+  try { micTrack?.close(); } catch {}
+  micTrack = null;
+  try { await client?.leave(); } catch {}
+  client = null;
+  pill("pVoice", "voice: off");
+}
+
+async function notify(event, result) {
+  if (!agentId) return;
+  try { await api("/api/session/event", { agentId, event, ...(result ? { result } : {}) }); }
+  catch (e) {
+    log(`event ${event} failed: ${e.message}`);
+    if (e.status === 404 || e.status === 410) { await leaveVoice(false); }
+  }
+}
+
+async function countdown(myRun, key, seconds) {
+  for (let s = seconds; s > 0; s--) {
+    if (myRun !== runId) return false;
+    show(PROMPTS[key][0], PROMPTS[key][1], String(s));
+    await sleep(1000);
+  }
+  return myRun === runId;
+}
+
+async function readResult(myRun, previousId) {
+  const deadline = Date.now() + RESULT_WAIT_MS;
+  while (Date.now() < deadline && myRun === runId) {
+    try {
+      const st = await api("/api/sensor/status");
+      const ls = st.last_session;
+      if (st.phase === "IDLE" && ls && ls.session_id && ls.session_id !== previousId) return { st, ls };
+    } catch {}
+    await sleep(500);
+  }
+  return null;
+}
+
+async function runScreening() {
+  const myRun = ++runId;
+  $("start").disabled = true;
+  $("stats").style.display = "none";
+  await ensureVoice();
+  if (myRun !== runId) return;
+
+  let previousId = null;
+  try { previousId = (await api("/api/sensor/status")).last_session?.session_id ?? null; } catch {}
+  let sensorOk = true;
+  try { await api("/api/sensor/start", {}); pill("pSensor", "sensor: ok", "on"); }
+  catch (e) { sensorOk = false; pill("pSensor", "sensor: unreachable", "bad"); log("sensor start failed: " + e.message); }
+
+  notify("baseline");
+  if (!(await countdown(myRun, "baseline", BASELINE_S))) return;
+  notify("breath");
+  if (!(await countdown(myRun, "breath", BREATH_S))) return;
+  notify("recovery");
+  if (!(await countdown(myRun, "recovery", RECOVERY_S))) return;
+
+  show("ANALYZING", "Edge AI model is classifying your breath pattern.", "...");
+  const got = sensorOk ? await readResult(myRun, previousId) : null;
+  if (myRun !== runId) return;
+  if (got) {
+    const { st, ls } = got;
+    show("RESULT", "Ask NOSTRA about your result.", "", CLASS_LABEL[ls.predicted_class] || ls.predicted_class);
+    $("vs").textContent = Number(ls.vote_share).toFixed(2);
+    $("tc").textContent = Number(st.temp_c).toFixed(1) + " C";
+    $("rh").textContent = Number(st.rh).toFixed(1) + "%";
+    $("stats").style.display = "grid";
+    notify("result", { predictedClass: ls.predicted_class, voteShare: Number(ls.vote_share), quality: ls.quality || "simulated",
+                       sessionId: String(ls.session_id).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64) });
+  } else {
+    show("RESULT", "Sensor result not available. Tap Repeat Screening.", "", "NO RESULT");
+    notify("no_result");
+  }
+  $("start").textContent = "Repeat Screening";
+  $("start").disabled = false;
+}
+
+$("start").onclick = () => runScreening();
+$("stop").onclick = async () => {
+  runId++;
+  await leaveVoice(true);
+  show("READY", "Tap Start Screening to begin.");
+  $("stats").style.display = "none";
+  $("start").textContent = "Start Screening";
+  $("start").disabled = false;
+};
+checkHealth();
+setInterval(checkHealth, 20000);
+</script>
+</body>
+</html>
