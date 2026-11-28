@@ -23,6 +23,6 @@ services:
       - key: NOSTRA_STT_LANGUAGE
         value: en
       - key: NOSTRA_MAX_SESSION_MS
-        value: "180000"
+        value: "300000"
       - key: NOSTRA_IDLE_TIMEOUT
         value: "30"

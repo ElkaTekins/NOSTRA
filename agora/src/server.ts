@@ -46,7 +46,7 @@ const area = process.env.AGORA_AREA === "EU" ? Area.EU : Area.US;
 // ═══════════════════════════════════════════════════════════════════
 // SESSION LIMITS — keep demo within free tier (300 Agora Conv. AI min)
 // ═══════════════════════════════════════════════════════════════════
-const MAX_SESSION_DURATION_MS = Number(process.env.NOSTRA_MAX_SESSION_MS ?? 3 * 60_000); // 3 min default
+const MAX_SESSION_DURATION_MS = Number(process.env.NOSTRA_MAX_SESSION_MS ?? 5 * 60_000); // 5 min default (intake + result + Q&A)
 const IDLE_TIMEOUT_S = Number(process.env.NOSTRA_IDLE_TIMEOUT ?? 30); // 30s (was 60)
 
 // Local database directories setup
