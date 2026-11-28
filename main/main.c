@@ -144,7 +144,7 @@ void app_main(void)
 
     /* ── Sensor client ──────────────────────────────────────── */
     app_sensor_config_t sensor_cfg = {
-        .base_url = "http://192.168.4.1",
+        .base_url = "http://10.101.176.49",
         .secret = "nostra-sensor-secret-demo",
         .timeout_ms = 3000,
     };
