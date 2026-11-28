@@ -553,6 +553,8 @@ void maintainWifi() {
   }
   if (lastWifiAttempt == 0 || millis() - lastWifiAttempt >= WIFI_RETRY_MS) {
     lastWifiAttempt = millis();
+    Serial.print("Wi-Fi retry: SSID=\""); Serial.print(WIFI_SSID);
+    Serial.print("\" status="); Serial.println(WiFi.status());
     WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
@@ -566,6 +568,8 @@ void setup() {
     Serial.println("Set local Wi-Fi values in this sketch before connecting.");
     while (true) delay(1000);
   }
+  Serial.print("Firmware Wi-Fi module: "); Serial.println(WiFi.firmwareVersion());
+  Serial.print("Connecting to SSID \""); Serial.print(WIFI_SSID); Serial.println("\" (2.4 GHz only)...");
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   lastWifiAttempt = millis();
   for (uint8_t i = 0; i < 20 && WiFi.status() != WL_CONNECTED; ++i) delay(500);

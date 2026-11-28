@@ -75,3 +75,7 @@ CONFIG_AUDIO_ENCODER_OPUS_SUPPORT=y
 CONFIG_AUDIO_DECODER_OPUS_SUPPORT=y
 CONFIG_ESP_CAPTURE_ENABLE_AUDIO=y
 CONFIG_CODEC_ES8311_SUPPORT=y
+
+# The current ESP-IDF master bootloader is ~0x260 bytes over the 0x6000 limit
+# imposed by the 0x8000 partition-table offset; dropping bootloader logs fits it.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y

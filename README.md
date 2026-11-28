@@ -49,12 +49,11 @@ Rather than relying on a fragile single-gas sensor, **NOSTRA** samples the compl
    - [Step 1: Deploy Cloud Backend (Render.com)](#step-1-deploy-cloud-backend-rendercom)
    - [Step 2: Flash Arduino Sensor & Edge ML Node](#step-2-flash-arduino-sensor--edge-ml-node)
    - [Step 3: Build & Flash ESP-Mosaico Terminal](#step-3-build--flash-esp-mosaico-terminal)
-5. [Laptop-Free Demo Day Operation](#-laptop-free-demo-day-operation)
-6. [How the Device Works & Patient Guidance Flow](#-how-the-device-works--patient-guidance-flow)
-7. [Accessing Datasets & Cloud Storage](#-accessing-datasets--cloud-storage)
-8. [Model Retraining Pipeline](#-model-retraining-pipeline)
-9. [Repository Layout](#-repository-layout)
-10. [Safety & Data Provenance Disclaimer](#-safety--data-provenance-disclaimer)
+5. [How the Device Works & Patient Guidance Flow](#-how-the-device-works--patient-guidance-flow)
+6. [Accessing Datasets & Cloud Storage](#-accessing-datasets--cloud-storage)
+7. [Model Retraining Pipeline](#-model-retraining-pipeline)
+8. [Repository Layout](#-repository-layout)
+9. [Safety & Data Provenance Disclaimer](#-safety--data-provenance-disclaimer)
 
 ---
 
@@ -178,29 +177,6 @@ The ESP-Mosaico firmware runs the GSP display, handles touchscreen inputs, and i
    ```
    Use `system-update` after layout/resource changes (this release changes the UI
    layout); `app-update` is enough for later code-only changes.
-
----
-
-## 🎪 Laptop-Free Demo Day Operation
-
-Follow this 3-step operational procedure at your exhibition booth:
-
-1. **Power Up Hardware:**  
-   Plug both the Arduino UNO R4 WiFi and ESP-Mosaico boards into your power bank or dual USB charger. Both boards will automatically connect to your designated Wi-Fi.
-2. **Warm-Up Cloud Backend:**  
-   Open `https://<your-render-url>/health` once on your smartphone to ensure the server container is warm.
-3. **Screening Protocol per Visitor (~3 Minutes):**
-   * **0:00 – 0:30 (Briefing):** Explain the purpose of NOSTRA verbally to the visitor.
-   * **0:30 – 1:30 (Breath Screening):** Touch **Start Screening** on the ESP-Mosaico LCD. The voice assistant will guide the visitor through Baseline (10s), Exhale (8s), and Chamber Recovery (13s). The edge ML result will immediately appear on screen.
-   * **1:30 – 2:30 (Trilingual Q&A):** The visitor may ask questions in English, Indonesian, or Malay.
-   * **2:30 – 3:00 (Session Completion):** Press **Stop** (or allow the 3-minute hard cutoff to trigger). The session CSV is saved and committed to GitHub/database.
-
-### Real-Time Quota Dashboard
-Monitor live usage directly from your smartphone at any time:
-```
-https://<your-render-url>/api/quota
-```
-* Displays used minutes, remaining free minutes (out of 300), active connections, and safety indicator (`🟢 Quota healthy` / `🟡 Over 60%` / `⚠️ Over 80%`).
 
 ---
 
