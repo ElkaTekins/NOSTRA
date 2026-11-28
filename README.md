@@ -50,10 +50,11 @@ Rather than relying on a fragile single-gas sensor, **NOSTRA** samples the compl
    - [Step 2: Flash Arduino Sensor & Edge ML Node](#step-2-flash-arduino-sensor--edge-ml-node)
    - [Step 3: Build & Flash ESP-Mosaico Terminal](#step-3-build--flash-esp-mosaico-terminal)
 5. [Laptop-Free Demo Day Operation](#-laptop-free-demo-day-operation)
-6. [Accessing Datasets & Cloud Storage](#-accessing-datasets--cloud-storage)
-7. [Model Retraining Pipeline](#-model-retraining-pipeline)
-8. [Repository Layout](#-repository-layout)
-9. [Safety & Data Provenance Disclaimer](#-safety--data-provenance-disclaimer)
+6. [How the Device Works & Patient Guidance Flow](#-how-the-device-works--patient-guidance-flow)
+7. [Accessing Datasets & Cloud Storage](#-accessing-datasets--cloud-storage)
+8. [Model Retraining Pipeline](#-model-retraining-pipeline)
+9. [Repository Layout](#-repository-layout)
+10. [Safety & Data Provenance Disclaimer](#-safety--data-provenance-disclaimer)
 
 ---
 
@@ -194,6 +195,43 @@ Monitor live usage directly from your smartphone at any time:
 https://<your-render-url>/api/quota
 ```
 * Displays used minutes, remaining free minutes (out of 300), active connections, and safety indicator (`🟢 Quota healthy` / `🟡 Over 60%` / `⚠️ Over 80%`).
+
+---
+
+## 🫁 How the Device Works & Patient Guidance Flow
+
+NOSTRA combines a terminal for the patient and operator, a sensor node, and optional online voice guidance. The terminal starts a sensor cycle and displays timed instructions. The sensor node samples its channels, extracts features, and runs its on-device classifier; the terminal then requests the reported cycle result. When internet and the voice service are available, the patient can also hear guidance and ask general questions. The screening cycle is designed to finish in about 30 seconds.
+
+```mermaid
+flowchart TD
+    A[Operator explains the demo and obtains consent] --> B[Patient uses Start Screening on terminal]
+    B --> C[Terminal requests a sensor cycle]
+    B --> D[Optional voice session connects]
+    C --> E[Baseline: 10 seconds<br/>Stay still; do not blow]
+    E --> F[Breath: 8 seconds<br/>Exhale gently toward intake]
+    F --> G[Recovery: about 12 seconds<br/>Wait while chamber resets]
+    G --> H[Sensor node extracts features and runs edge model]
+    H --> I[Terminal requests and displays reported result]
+    I --> J[Operator explains demo result and limitations]
+    J --> K[Stop session or return to start]
+    D -. optional .-> E
+    I -. if online .-> L[Optional general voice Q&A]
+```
+
+### Suggested operator and patient steps
+
+1. **Explain and prepare:** Tell the patient this is a research demonstration using simulated data, not a medical test. Ask whether they are comfortable participating. Keep the sensor intake unobstructed and follow the event operator's hygiene procedure between participants.
+2. **Start:** On the home screen, tap **Start Screening**. If the voice service is connected, it may provide spoken prompts; the on-screen instructions and countdown are the primary guide.
+3. **Baseline (10 s):** Ask the patient to remain still and not exhale toward the intake while the device records its baseline.
+4. **Exhale (8 s):** Ask them to exhale gently and steadily toward the intake, following the screen prompt. Do not ask them to force their breath or hold their breath.
+5. **Recovery (about 12 s):** Ask them to wait while the sensor chamber resets and the model finishes processing. The terminal then displays the cycle output, if available.
+6. **Finish:** Explain that the displayed class is synthetic/demo output and has no diagnostic meaning. Use **Stop** to end an active voice session and return home, or **Repeat Screening** if the patient wants another demo cycle. End or disconnect the voice session after any general Q&A.
+
+### What happens to the data
+
+The sensor node produces a cycle result locally, and the terminal polls its status endpoint after the timed flow. Online voice assistance and cloud dataset logging require their respective network services and configuration; they are not required to show the local UI flow. A session may end without a sensor result if the node is unavailable. The current UI result is explicitly synthetic, and neither a class label nor a voice response should be interpreted as a diagnosis or treatment recommendation.
+
+> **Implementation note:** The terminal UI's current phases are timed prompts. It starts the Arduino cycle and polls for its result at the end, but does not synchronize each displayed phase transition to the node's live phase. Spoken prompts depend on the optional Agora integration and network availability.
 
 ---
 
