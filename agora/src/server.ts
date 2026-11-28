@@ -13,7 +13,8 @@ import {
   OpenAI,
   OpenAITTS,
 } from "agora-agents";
-import { RtcRole, RtcTokenBuilder } from "agora-token";
+import agoraTokenPkg from "agora-token";
+const { RtcRole, RtcTokenBuilder } = agoraTokenPkg;
 import { z } from "zod";
 
 const required = (name: string): string => {
